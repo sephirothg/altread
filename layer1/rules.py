@@ -1,0 +1,354 @@
+"""Configurable pure-Python anomaly detection rules for Layer 1.
+
+Rules focus on *dynamic changes* (price moves, real volume surges, OI shifts,
+L/S shifts or fresh threshold crossings, and sudden smart-money shifts) rather
+than static structural baselines that would re-trigger every minute.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+
+from config.settings import Layer1Thresholds
+from config.watchlist import CoinConfig
+from layer1.extensions import AnomalyRule
+from utils.models import AnomalyHit, MarketSnapshot
+
+
+def _pct_change(current: float, previous: float) -> float | None:
+    if previous == 0:
+        return None
+    return ((current - previous) / abs(previous)) * 100.0
+
+
+def _severity(ratio: float) -> str:
+    if ratio >= 2.0:
+        return "high"
+    if ratio >= 1.35:
+        return "medium"
+    return "low"
+
+
+class PriceChangeRule(AnomalyRule):
+    """Detect abnormal price move (up or down) relative to the previous snapshot."""
+
+    @property
+    def name(self) -> str:
+        return "price_change"
+
+    def evaluate(
+        self,
+        snapshot: MarketSnapshot,
+        history: Sequence[MarketSnapshot],
+        thresholds: Layer1Thresholds,
+        coin: CoinConfig,
+    ) -> AnomalyHit | None:
+        if not history:
+            return None
+        prev = history[-1]
+        pct = _pct_change(snapshot.price, prev.price)
+        if pct is None or abs(pct) < thresholds.price_change_pct:
+            return None
+        direction = "up" if pct > 0 else "down"
+        return AnomalyHit(
+            rule_name=self.name,
+            metric="price_change_pct",
+            current_value=round(pct, 3),
+            baseline_value=prev.price,
+            threshold=thresholds.price_change_pct,
+            severity=_severity(abs(pct) / max(thresholds.price_change_pct, 1e-6)),
+            description=(
+                f"Price moved {direction} {pct:+.2f}% "
+                f"({prev.price:.6g} -> {snapshot.price:.6g}, "
+                f"threshold +/-{thresholds.price_change_pct:.2f}%)"
+            ),
+            metadata={"direction": direction, "previous_price": prev.price},
+        )
+
+
+class VolumeSpikeRule(AnomalyRule):
+    """Detect abnormal interval volume spike with a minimum USD volume floor."""
+
+    @property
+    def name(self) -> str:
+        return "volume_spike"
+
+    def evaluate(
+        self,
+        snapshot: MarketSnapshot,
+        history: Sequence[MarketSnapshot],
+        thresholds: Layer1Thresholds,
+        coin: CoinConfig,
+    ) -> AnomalyHit | None:
+        current_vol = snapshot.interval_volume
+        if current_vol is None or current_vol <= 0:
+            return None
+
+        # Ignore tiny-liquidity candles (e.g., $500 vs $80 baseline).
+        if current_vol < thresholds.min_interval_volume_usd:
+            return None
+
+        past_vols = [
+            item.interval_volume
+            for item in history
+            if item.interval_volume is not None and item.interval_volume > 0
+        ]
+        if not past_vols:
+            return None
+
+        baseline = sum(past_vols) / len(past_vols)
+        if baseline <= 0:
+            return None
+
+        multiplier = current_vol / baseline
+        if multiplier < thresholds.volume_spike_multiplier:
+            return None
+
+        return AnomalyHit(
+            rule_name=self.name,
+            metric="volume_spike_multiplier",
+            current_value=round(multiplier, 3),
+            baseline_value=round(baseline, 2),
+            threshold=thresholds.volume_spike_multiplier,
+            severity=_severity(multiplier / max(thresholds.volume_spike_multiplier, 1e-6)),
+            description=(
+                f"Interval volume spiked {multiplier:.2f}x baseline "
+                f"(${current_vol:,.0f} vs avg ${baseline:,.0f}, "
+                f"threshold {thresholds.volume_spike_multiplier:.2f}x, "
+                f"min ${thresholds.min_interval_volume_usd:,.0f})"
+            ),
+            metadata={"interval_volume": current_vol, "samples": len(past_vols)},
+        )
+
+
+class OpenInterestSpikeRule(AnomalyRule):
+    """Detect sharp Open Interest expansion or contraction vs previous snapshot."""
+
+    @property
+    def name(self) -> str:
+        return "open_interest_spike"
+
+    def evaluate(
+        self,
+        snapshot: MarketSnapshot,
+        history: Sequence[MarketSnapshot],
+        thresholds: Layer1Thresholds,
+        coin: CoinConfig,
+    ) -> AnomalyHit | None:
+        if not history:
+            return None
+        prev = history[-1]
+        pct = _pct_change(snapshot.open_interest, prev.open_interest)
+        if pct is None or abs(pct) < thresholds.oi_change_pct:
+            return None
+
+        direction = "surge" if pct > 0 else "drop"
+        return AnomalyHit(
+            rule_name=self.name,
+            metric="oi_change_pct",
+            current_value=round(pct, 3),
+            baseline_value=prev.open_interest,
+            threshold=thresholds.oi_change_pct,
+            severity=_severity(abs(pct) / max(thresholds.oi_change_pct, 1e-6)),
+            description=(
+                f"Open Interest {direction} {pct:+.2f}% "
+                f"({prev.open_interest:,.2f} -> {snapshot.open_interest:,.2f}, "
+                f"threshold +/-{thresholds.oi_change_pct:.2f}%)"
+            ),
+            metadata={"direction": direction, "previous_oi": prev.open_interest},
+        )
+
+
+class LongShortRatioRule(AnomalyRule):
+    """Detect rapid Long/Short ratio shifts or *fresh crossings* into extreme skew."""
+
+    @property
+    def name(self) -> str:
+        return "long_short_ratio"
+
+    def evaluate(
+        self,
+        snapshot: MarketSnapshot,
+        history: Sequence[MarketSnapshot],
+        thresholds: Layer1Thresholds,
+        coin: CoinConfig,
+    ) -> AnomalyHit | None:
+        current = snapshot.long_short_ratio
+        if current is None:
+            return None
+
+        prev_ratios = [h.long_short_ratio for h in history if h.long_short_ratio is not None]
+        if not prev_ratios:
+            return None
+
+        prev = prev_ratios[-1]
+
+        # Only trigger extreme skew on a fresh crossing, not every poll while flat.
+        if prev < thresholds.ls_ratio_extreme_high <= current:
+            return AnomalyHit(
+                rule_name=self.name,
+                metric="long_short_ratio_extreme_cross",
+                current_value=round(current, 4),
+                baseline_value=round(prev, 4),
+                threshold=thresholds.ls_ratio_extreme_high,
+                severity="high",
+                description=(
+                    f"Long/Short ratio freshly crossed into crowded long: "
+                    f"{prev:.2f} -> {current:.2f} (>= {thresholds.ls_ratio_extreme_high:.2f})"
+                ),
+                metadata={"condition": "crossed_extreme_high"},
+            )
+        if prev > thresholds.ls_ratio_extreme_low >= current:
+            return AnomalyHit(
+                rule_name=self.name,
+                metric="long_short_ratio_extreme_cross",
+                current_value=round(current, 4),
+                baseline_value=round(prev, 4),
+                threshold=thresholds.ls_ratio_extreme_low,
+                severity="high",
+                description=(
+                    f"Long/Short ratio freshly crossed into crowded short: "
+                    f"{prev:.2f} -> {current:.2f} (<= {thresholds.ls_ratio_extreme_low:.2f})"
+                ),
+                metadata={"condition": "crossed_extreme_low"},
+            )
+
+        pct = _pct_change(current, prev)
+        if pct is None or abs(pct) < thresholds.ls_ratio_change_pct:
+            return None
+
+        return AnomalyHit(
+            rule_name=self.name,
+            metric="long_short_ratio_change_pct",
+            current_value=round(pct, 3),
+            baseline_value=prev,
+            threshold=thresholds.ls_ratio_change_pct,
+            severity=_severity(abs(pct) / max(thresholds.ls_ratio_change_pct, 1e-6)),
+            description=(
+                f"Long/Short ratio shifted {pct:+.2f}% "
+                f"({prev:.3f} -> {current:.3f}, "
+                f"threshold +/-{thresholds.ls_ratio_change_pct:.2f}%)"
+            ),
+            metadata={"condition": "shift", "previous_ratio": prev},
+        )
+
+
+class SmartMoneyProxyRule(AnomalyRule):
+    """Pure-Python dynamic smart-money proxies (delta-based, noise-filtered).
+
+    Detects:
+    1. Sudden *change* in top-trader vs. global L/S divergence (percentage-point delta)
+       rather than static structural gaps that stay constant every minute.
+    2. Aggressive taker buy/sell imbalance when candle USD volume exceeds the
+       configured ``min_interval_volume_usd`` floor and freshly crosses the threshold.
+    """
+
+    @property
+    def name(self) -> str:
+        return "smart_money_proxy"
+
+    @staticmethod
+    def _divergence_pct(snap: MarketSnapshot) -> float | None:
+        if (
+            snap.top_trader_long_short_ratio is None
+            or snap.long_short_ratio is None
+            or snap.long_short_ratio <= 0
+        ):
+            return None
+        return (
+            (snap.top_trader_long_short_ratio - snap.long_short_ratio)
+            / snap.long_short_ratio
+            * 100.0
+        )
+
+    def evaluate(
+        self,
+        snapshot: MarketSnapshot,
+        history: Sequence[MarketSnapshot],
+        thresholds: Layer1Thresholds,
+        coin: CoinConfig,
+    ) -> AnomalyHit | None:
+        if not history:
+            return None
+        prev = history[-1]
+
+        # Proxy 1: Sudden shift in top-trader vs global L/S divergence.
+        curr_div = self._divergence_pct(snapshot)
+        prev_div = self._divergence_pct(prev)
+        if curr_div is not None and prev_div is not None:
+            div_delta = curr_div - prev_div
+            if abs(div_delta) >= thresholds.smart_money_divergence_pct:
+                direction = "more bullish" if div_delta > 0 else "more bearish"
+                return AnomalyHit(
+                    rule_name=self.name,
+                    metric="top_vs_global_ls_divergence_delta_pct",
+                    current_value=round(div_delta, 2),
+                    baseline_value=round(prev_div, 2),
+                    threshold=thresholds.smart_money_divergence_pct,
+                    severity=_severity(
+                        abs(div_delta) / max(thresholds.smart_money_divergence_pct, 1e-6)
+                    ),
+                    description=(
+                        f"Smart-money proxy: top-trader divergence shifted {direction} by "
+                        f"{div_delta:+.1f}pp ({prev_div:+.1f}% -> {curr_div:+.1f}%, "
+                        f"top {snapshot.top_trader_long_short_ratio:.2f} vs "
+                        f"global {snapshot.long_short_ratio:.2f})"
+                    ),
+                    metadata={
+                        "proxy": "top_trader_divergence_delta",
+                        "current_divergence_pct": round(curr_div, 2),
+                        "previous_divergence_pct": round(prev_div, 2),
+                    },
+                )
+
+        # Proxy 2: Aggressive taker buy/sell imbalance on meaningful USD volume (fresh crossing).
+        taker = snapshot.taker_buy_sell_ratio
+        prev_taker = prev.taker_buy_sell_ratio
+        has_sufficient_vol = (
+            snapshot.interval_volume is None
+            or snapshot.interval_volume >= thresholds.min_interval_volume_usd
+        )
+        if taker is not None and prev_taker is not None and has_sufficient_vol:
+            if prev_taker < thresholds.taker_buy_sell_high <= taker:
+                return AnomalyHit(
+                    rule_name=self.name,
+                    metric="taker_buy_sell_ratio",
+                    current_value=round(taker, 3),
+                    baseline_value=round(prev_taker, 3),
+                    threshold=thresholds.taker_buy_sell_high,
+                    severity="medium",
+                    description=(
+                        f"Smart-money proxy: aggressive taker buying spike "
+                        f"(buy/sell ratio {prev_taker:.2f} -> {taker:.2f} "
+                        f">= {thresholds.taker_buy_sell_high:.2f})"
+                    ),
+                    metadata={"proxy": "taker_imbalance", "side": "buy"},
+                )
+            if prev_taker > thresholds.taker_buy_sell_low >= taker:
+                return AnomalyHit(
+                    rule_name=self.name,
+                    metric="taker_buy_sell_ratio",
+                    current_value=round(taker, 3),
+                    baseline_value=round(prev_taker, 3),
+                    threshold=thresholds.taker_buy_sell_low,
+                    severity="medium",
+                    description=(
+                        f"Smart-money proxy: aggressive taker selling spike "
+                        f"(buy/sell ratio {prev_taker:.2f} -> {taker:.2f} "
+                        f"<= {thresholds.taker_buy_sell_low:.2f})"
+                    ),
+                    metadata={"proxy": "taker_imbalance", "side": "sell"},
+                )
+
+        return None
+
+
+def build_default_rules() -> list[AnomalyRule]:
+    """Return the default pure-Python Layer 1 rule suite."""
+    return [
+        PriceChangeRule(),
+        VolumeSpikeRule(),
+        OpenInterestSpikeRule(),
+        LongShortRatioRule(),
+        SmartMoneyProxyRule(),
+    ]

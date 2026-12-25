@@ -1,0 +1,23 @@
+# Environment & secrets
+.env
+.env.local
+
+# Python artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+*.egg-info/
+dist/
+build/
+
+# Runtime logs & local state
+logs/
+data/
+*.log
+
+# Private research case lists & downloaded historical caches
+research/cases.local.json
+research/output/

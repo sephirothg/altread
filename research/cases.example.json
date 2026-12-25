@@ -1,0 +1,26 @@
+{
+  "cohorts": [
+    {
+      "cohort_id": "COHORT_EXAMPLE",
+      "notes": "Copy this file to research/cases.local.json (git-ignored) and fill in your coin cohorts and historical event windows.",
+      "cases": [
+        {
+          "symbol": "LAB",
+          "binance_symbol": "LABUSDT",
+          "event_window_start": "2026-12-18T00:00:00Z",
+          "event_window_end": "2026-12-25T00:00:00Z",
+          "phase_label": "recent_7d_sample",
+          "notes": "Example recent 7-day window to verify historical kline, funding, OI, and L/S fetching."
+        },
+        {
+          "symbol": "4",
+          "binance_symbol": "4USDT",
+          "event_window_start": "2026-12-18T00:00:00Z",
+          "event_window_end": "2026-12-25T00:00:00Z",
+          "phase_label": "recent_7d_sample",
+          "notes": "Second example coin for cross-case microstructure comparison."
+        }
+      ]
+    }
+  ]
+}

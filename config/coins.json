@@ -1,0 +1,37 @@
+{
+  "default_quote": "USDT",
+  "coins": [
+    {
+      "symbol": "LAB",
+      "binance_symbol": "LABUSDT",
+      "enabled": true,
+      "tags": ["watchlist", "initial"],
+      "threshold_overrides": {},
+      "custom_metadata": {}
+    },
+    {
+      "symbol": "4",
+      "binance_symbol": "4USDT",
+      "enabled": true,
+      "tags": ["watchlist", "initial"],
+      "threshold_overrides": {},
+      "custom_metadata": {}
+    },
+    {
+      "symbol": "FOLKS",
+      "binance_symbol": "FOLKSUSDT",
+      "enabled": true,
+      "tags": ["watchlist", "initial"],
+      "threshold_overrides": {},
+      "custom_metadata": {}
+    },
+    {
+      "symbol": "ZEST",
+      "binance_symbol": "ZESTUSDT",
+      "enabled": true,
+      "tags": ["watchlist", "initial"],
+      "threshold_overrides": {},
+      "custom_metadata": {}
+    }
+  ]
+}
