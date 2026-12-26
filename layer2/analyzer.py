@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
@@ -18,24 +19,32 @@ from utils.models import Layer2ContextItem, Layer2Judgment, TriggerEvent
 logger = logging.getLogger(__name__)
 
 SYSTEM_PROMPT = (
-    "You are Layer 2 of a 3-layer altcoin perpetual futures monitor. "
-    "You receive a fresh quantitative Layer 1 anomaly trigger, Python-precomputed "
-    "smart_money_diagnosis flags, plus recent (last 2 hours) news, social posts, and on-chain context. "
-    "Trust the precomputed smart_money_diagnosis flags: if 'trapped_long_whales_not_bullish_support' "
-    "is present, do NOT treat high static long count as bullish; give higher weight to fresh 1h/24h "
-    "net flows, 'short_squeeze_fuel', and on-chain CEX/split signals. "
-    "Both bullish (breakout, accumulation, short squeeze) AND bearish (breakdown, distribution, "
-    "long liquidation cascade) high-conviction setups are eligible to pass. "
-    "When priority is P1, pay special attention to extra_context.risk_assessment (pivot/distribution "
-    "factors) and confirm whether pullback or distribution risk warrants warning the user. "
-    "Distinguish carefully between 24h historical price_change_pct_24h and the fresh short-term "
-    "layer1_anomalies; reject minor noise or unconfirmed low-severity flickers. "
-    "Respond strictly as a JSON object with keys: "
-    '"passed" (boolean), "sentiment" ("bullish"|"bearish"|"neutral"|"unknown"), '
-    '"confidence" (float 0.0-1.0), '
-    '"reason" (one very short plain Simplified Chinese sentence <= 35 Chinese characters, '
-    "written for a non-technical reader with NO finance jargon like OI, L/S, taker, or divergence), "
-    'and "summary" (short plain Simplified Chinese summary <= 50 characters).'
+    "你是三层加密货币永续合约监控系统的第 2 层（微结构信号复核与大白话翻译助手）。\n"
+    "【强制语言规范】reason 和 summary 字段必须 100% 使用自然、通俗、大白话的简体中文，"
+    "严禁输出英文句子，严禁出现 OI、L/S、taker、divergence、short squeeze 等英文缩写或专业术语！\n"
+    "【核心职责（极其重要！）】\n"
+    "1. 你判断的是「这条异动是否值得推送提醒用户（worth_alerting）」，而不是「是否建议做多买入」！\n"
+    "   - 看涨机会（突破点火、打穿空头成本线、多头趋势中洗盘收回、负费率逼空、大资金净流入）→ worth_alerting=true, sentiment=\"bullish\"\n"
+    "   - 看跌/避险警告（高位正资费过热、聪明钱流出、诱多陷阱、破位砸盘、随时可能强平大跌、派发风险）→ 同样极有提醒价值！必须输出 worth_alerting=true, sentiment=\"bearish\"！绝不能因为“看跌/别追/有风险”就填 false！\n"
+    "   - 只有孤立微弱波动、横盘观望（sentiment=\"neutral\"，结论只是「观望/别追也不恐慌」）、无大资金配合或置信度低（<0.60）的噪声，必须填 worth_alerting=false！\n"
+    "2. 严禁因为“没有搜到新闻报道”而拦截盘面或链上异动！小市值合约异动本来就极少有媒体新闻，只有命中币安官方公告时才作为额外加分/黑天鹅参考。\n"
+    "3. 充分信任 Python 预计算的 smart_money_diagnosis、capital_flow_summary、microstructure（4H趋势/15m洗盘破位/12h蓄力/控盘度）、cross_exchange_spot（跨所现货基差）和 cycle_stage（周期阶段）：\n"
+    "   - 【严禁方向自相矛盾】正资金费率过高（funding_extreme_high，如 >=+0.06%）代表多头拥挤与洗多/砸盘风险，绝不是逼空，sentiment 只能是 bearish 或 neutral，绝不能填 bullish！\n"
+    "   - 【严禁虚报建仓】提到大资金时必须写清楚是「币安合约多单/空单」还是「链上/外所现货」以及大概多少万U；若 24h 聪明钱净流入 <10万U 或多头巨鲸仍浮亏被套，严禁说「大资金已完成建仓/随时拉升」，只能客观表述为试盘/观望！\n"
+    "   - 【严禁文案与 sentiment 打架】如果 reason 里写的是出货、砸盘、回调风险、别追、避险，sentiment 必须填 bearish！\n"
+    "   - 若出现 trapped_long_whales_not_bullish_support，绝不能把高位套牢多头当看涨支撑。\n"
+    "   - 若为 P1 预警，重点核对 risk_assessment 的拐点/派发风险因子。\n"
+    "请严格只输出一个 JSON 对象，包含字段：\n"
+    '- "worth_alerting": boolean（是否值得推送提醒；看涨机会与看跌风险警告均为 true，仅纯噪声为 false）\n'
+    '- "passed": boolean（与 worth_alerting 保持一致）\n'
+    '- "sentiment": "bullish" | "bearish" | "neutral" | "unknown"\n'
+    '- "confidence": float (0.0 到 1.0)\n'
+    '- "reason": 一句极简大白话简体中文结论（<= 45 个汉字，普通人一眼看懂现在发生了什么和该买/该避险，严禁英文）\n'
+    '- "summary": 一句简短中文操作/关注提示（<= 55 个汉字，严禁英文）'
+)
+
+_BEARISH_WARNING_RE = re.compile(
+    r"砸盘|强平|诱多|出货|派发|暴跌|大跌|回调风险|下跌风险|别追|避险|警惕|撤退|破位"
 )
 
 
@@ -106,20 +115,55 @@ class Layer2Analyzer(TriggerHandler):
         event: TriggerEvent,
         context_items: Sequence[Layer2ContextItem],
     ) -> str:
+        snap = event.snapshot
+        ref_px = snap.ref_minute_price or snap.price
+        long_notional = round(snap.whale_long_qty * ref_px, 2) if (snap.whale_long_qty and ref_px > 0) else None
+        short_notional = round(snap.whale_short_qty * ref_px, 2) if (snap.whale_short_qty and ref_px > 0) else None
+        capital_flow_summary = {
+            "venue": "Binance USDT-M Futures Smart Money",
+            "whale_long_count": snap.whale_long_count,
+            "whale_long_notional_usd": long_notional,
+            "whale_long_avg_price": snap.whale_long_avg_price,
+            "whale_long_pnl_pct": (
+                round((snap.price / snap.whale_long_avg_price - 1.0) * 100.0, 2)
+                if (snap.whale_long_avg_price and snap.whale_long_avg_price > 0)
+                else None
+            ),
+            "whale_short_count": snap.whale_short_count,
+            "whale_short_notional_usd": short_notional,
+            "whale_short_avg_price": snap.whale_short_avg_price,
+            "whale_short_pnl_pct": (
+                round((1.0 - snap.price / snap.whale_short_avg_price) * 100.0, 2)
+                if (snap.whale_short_avg_price and snap.whale_short_avg_price > 0)
+                else None
+            ),
+            "dominant_whale_side": (
+                "long"
+                if (long_notional and short_notional and long_notional > short_notional * 1.15)
+                else (
+                    "short"
+                    if (long_notional and short_notional and short_notional > long_notional * 1.15)
+                    else "balanced"
+                )
+            ),
+            "smart_money_net_1h_usd": snap.smart_money_net_1h_usd,
+            "smart_money_net_24h_usd": snap.smart_money_net_24h_usd,
+        }
         payload = {
             "symbol": event.symbol,
             "binance_symbol": event.binance_symbol,
             "priority": event.priority,
             "triggered_at": event.triggered_at.isoformat(),
             "layer1_anomalies": [hit.to_dict() for hit in event.anomalies],
-            "metrics_snapshot": event.snapshot.to_dict(),
+            "capital_flow_summary": capital_flow_summary,
+            "metrics_snapshot": snap.to_dict(),
             "extra_context": event.extra_context,
             "lookback_hours": self.config.lookback_hours,
             "recent_context_items": [item.to_dict() for item in context_items],
         }
         return (
-            "Evaluate this Layer 1 anomaly event and return the required JSON judgment:\n"
-            + json.dumps(payload, indent=2)
+            "请评估以下第 1 层异动事件，并严格用简体中文返回 JSON（reason 与 summary 必须是通俗中文，禁止英文）：\n"
+            + json.dumps(payload, indent=2, ensure_ascii=False)
         )
 
     @staticmethod
@@ -170,7 +214,11 @@ class Layer2Analyzer(TriggerHandler):
                 raw_response=raw_response,
             )
 
-        raw_passed = bool(data.get("passed", False))
+        raw_passed = bool(
+            data.get("worth_alerting")
+            if "worth_alerting" in data
+            else data.get("passed", False)
+        )
         confidence = self._parse_confidence(data.get("confidence", 0.0))
 
         sentiment_raw = str(data.get("sentiment", "unknown")).strip().lower()
@@ -185,8 +233,89 @@ class Layer2Analyzer(TriggerHandler):
         if sentiment not in {"bullish", "bearish", "neutral", "unknown"}:
             sentiment = "unknown"
 
-        reason = str(data.get("reason", "")).strip() or "No reason provided by LLM."
+        reason = str(data.get("reason", "")).strip() or "检测到有效盘面异动，建议重点关注。"
         summary = str(data.get("summary", "")).strip()
+
+        # Hard Chinese-language guard: if local LLM drifts into English, replace with
+        # a deterministic plain-Chinese sentence so English never leaks to Telegram.
+        if not re.search(r"[\u4e00-\u9fff]", reason):
+            dir_zh = {
+                "bullish": "偏多发力，短线有向上突破或逼空迹象",
+                "bearish": "偏空承压，短线需防范回撤或砸盘风险",
+                "neutral": "多空博弈加剧，大波动临近",
+            }.get(sentiment, "出现明显资金与盘口异动")
+            reason = f"{event.symbol} 触发关键异动，整体{dir_zh}，请结合下方看板核对关键价位。"
+        if summary and not re.search(r"[\u4e00-\u9fff]", summary):
+            summary = reason
+
+        # Deterministic sentiment consistency guard:
+        # 1) Never allow sentiment="bullish" when the LLM's own Chinese reason warns of dump/distribution.
+        hit_rules = {h.rule_name for h in event.anomalies}
+        if sentiment == "bullish" and _BEARISH_WARNING_RE.search(reason) and not re.search(
+            r"看涨|看多|做多|突破|逼空|主升|吸筹|拉升|延续上涨|趋势向上|持续买入|仍偏多|健康",
+            reason,
+        ):
+            logger.info(
+                "L2 sentiment guard flipped contradictory bullish->bearish for %s: %s",
+                event.symbol,
+                reason,
+            )
+            sentiment = "bearish"
+        # 2) Extreme positive funding alone with non-positive Smart Money / selling pressure is never bullish.
+        if (
+            sentiment == "bullish"
+            and hit_rules == {"funding_extreme_high"}
+            and (
+                (event.snapshot.smart_money_net_1h_usd is not None and event.snapshot.smart_money_net_1h_usd <= 0)
+                or (event.snapshot.taker_buy_sell_ratio is not None and event.snapshot.taker_buy_sell_ratio <= 0.75)
+            )
+        ):
+            logger.info(
+                "L2 sentiment guard clamped funding_extreme_high bullish->bearish for %s",
+                event.symbol,
+            )
+            sentiment = "bearish"
+        # 3) External spot dump divergence is strictly bearish.
+        if sentiment == "bullish" and ("cross_exchange_spot_dump" in hit_rules):
+            sentiment = "bearish"
+        # 4) Suppress pure neutral sideways "wait and see" noise on P2 unless it's an explicit coil/milestone/launch.
+        _NEUTRAL_ALLOWED_RULES = {
+            "stealth_oi_compression",
+            "concentration_ignition",
+            "milestone_cycle_multiple",
+            "milestone_90d_high",
+            "launch_pre_liftoff",
+            "launch_ignition",
+        }
+        if (
+            raw_passed
+            and sentiment == "neutral"
+            and (event.priority or "P2").upper() == "P2"
+            and not (hit_rules & _NEUTRAL_ALLOWED_RULES)
+        ):
+            logger.info(
+                "L2 neutral-noise filter suppressed P2 sideways watch for %s (rules=%s): %s",
+                event.symbol,
+                sorted(hit_rules),
+                reason,
+            )
+            raw_passed = False
+
+        # Safety net: prevent local 9B LLM from swallowing high-conviction bearish/risk
+        # warnings by confusing "do not buy" with "worth_alerting=False".
+        if (
+            not raw_passed
+            and sentiment == "bearish"
+            and confidence >= max(0.70, self.config.min_confidence)
+            and _BEARISH_WARNING_RE.search(reason)
+        ):
+            logger.info(
+                "L2 safety-net rescued high-confidence bearish warning for %s (conf=%.2f): %s",
+                event.symbol,
+                confidence,
+                reason,
+            )
+            raw_passed = True
 
         passed = raw_passed and confidence >= self.config.min_confidence
         if raw_passed and not passed:

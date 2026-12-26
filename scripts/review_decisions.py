@@ -31,7 +31,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from config.settings import load_config
-from layer3.imessage import IMessageChannel
+from layer3.telegram import TelegramAlertChannel
 from utils.models import utc_now
 
 _TZ_BEIJING = timezone(timedelta(hours=8))
@@ -417,7 +417,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--hit-pct", type=float, default=3.0)
     parser.add_argument("--miss-pct", type=float, default=5.0)
     parser.add_argument("--output", type=Path, default=Path("logs/weekly_review.md"))
-    parser.add_argument("--send-imessage", action="store_true", help="Push 5-line Chinese summary via iMessage")
+    parser.add_argument("--send-telegram", action="store_true", help="Push 5-line Chinese summary via Telegram")
     return parser.parse_args(argv)
 
 
@@ -437,11 +437,11 @@ def main(argv: list[str] | None = None) -> int:
     print(md)
     print(f"Saved compact review to {args.output}")
 
-    if args.send_imessage:
+    if args.send_telegram:
         cfg = load_config(".env")
         summary_msg = render_imessage_scorecard(graded, days=args.days, output_path=args.output)
-        res = IMessageChannel(cfg.layer3).send("REVIEW", summary_msg)
-        print(f"iMessage scorecard delivery: delivered={res.delivered} | {res.detail}")
+        res = TelegramAlertChannel(cfg.layer3).send("REVIEW", summary_msg)
+        print(f"Telegram scorecard delivery: delivered={res.delivered} | {res.detail}")
     return 0
 
 

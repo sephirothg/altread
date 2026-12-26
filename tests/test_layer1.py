@@ -98,6 +98,32 @@ class TestLayer1(unittest.TestCase):
             detector.evaluate(coin, _snap("LAB", ls_ratio=3.54, top_ls_ratio=1.29, interval_volume=2100.0))
         )
 
+    def test_taker_spike_ignores_zero_or_none_volume_and_flat_sideways_noise(self) -> None:
+        detector = AnomalyDetector(Layer1Config())
+        coin = CoinConfig(symbol="LAB", binance_symbol="LABUSDT")
+        base = _snap("LAB", price=0.0218, taker_ratio=0.81, interval_volume=40_000.0)
+        self.assertIsNone(detector.evaluate(coin, base))
+
+        # interval_volume=None or $0 with taker jumping to 2.50 -> MUST NOT trigger!
+        zero_vol = _snap("LAB", price=0.0218, taker_ratio=2.50, interval_volume=0.0)
+        zero_vol.interval_volume = None
+        self.assertIsNone(detector.evaluate(coin, zero_vol))
+
+        # $55k volume with flat 0.05% price move -> still below 2x floor ($100k) and <0.4% move -> ignored!
+        prev_flat = _snap("LAB", price=0.0218, taker_ratio=1.00, interval_volume=40_000.0)
+        self.assertIsNone(detector.evaluate(coin, prev_flat))
+        flat_small = _snap("LAB", price=0.02181, taker_ratio=2.50, interval_volume=55_000.0)
+        self.assertIsNone(detector.evaluate(coin, flat_small))
+
+        # Real move (+0.8%) + $60k volume + fresh taker crossing -> triggers!
+        prev_ok = _snap("LAB", price=0.02181, taker_ratio=1.10, interval_volume=40_000.0)
+        self.assertIsNone(detector.evaluate(coin, prev_ok))
+        real_move = _snap("LAB", price=0.02200, taker_ratio=2.10, interval_volume=60_000.0)
+        ev = detector.evaluate(coin, real_move)
+        self.assertIsNotNone(ev)
+        assert ev is not None
+        self.assertEqual(ev.anomalies[0].rule_name, "smart_money_proxy")
+
     def test_volume_spike_ignores_tiny_usd_candles(self) -> None:
         detector = AnomalyDetector(
             Layer1Config(

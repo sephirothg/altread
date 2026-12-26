@@ -1,0 +1,988 @@
+"""Pure-Python microstructure signal plugins for Layer 1 (zero LLM cost).
+
+Implements three empirically calibrated quantitative modules:
+- Priority #2: Regime-gated 15m Shakeout V-Recovery vs. Solid Breakdown rule
+- Priority #1: 12h Stealth OI Compression (volatility squeeze pre-breakout) radar
+- Priority #3: OI/24h-Volume Concentration Ratio & Extreme Funding inflection rules
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from abc import ABC, abstractmethod
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from config.settings import Layer1Thresholds
+from config.watchlist import CoinConfig
+from layer1.extensions import AnomalyRule, SignalProvider
+from utils.models import AnomalyHit, MarketSnapshot
+
+logger = logging.getLogger(__name__)
+
+
+def compute_ema(values: Sequence[float], period: int) -> float | None:
+    """Compute exponential moving average for a sequence of closes."""
+    if not values or period <= 0 or len(values) < period:
+        return None
+    k = 2.0 / (period + 1.0)
+    ema = sum(values[:period]) / period
+    for v in values[period:]:
+        ema = v * k + ema * (1.0 - k)
+    return ema
+
+
+@dataclass(slots=True)
+class Bar15mMetrics:
+    """Closed 15m candlestick metrics used for shakeout vs breakdown classification."""
+
+    open_time_ms: int
+    open_price: float
+    high_price: float
+    low_price: float
+    close_price: float
+    quote_volume: float
+    drop_from_open_pct: float  # negative when low < open
+    body_pct: float
+    lower_wick_pct: float
+    recovery_ratio: float  # (close - low) / (open - low) when open > low
+
+
+@dataclass(slots=True)
+class Regime4hMetrics:
+    """4H trend regime, EMA ribbon coil, and 7-day breakout context."""
+
+    regime: str  # "bullish" | "neutral" | "bearish"
+    close_price: float
+    ema20: float | None
+    ema50: float | None
+    ema_ribbon_gap_pct: float | None = None
+    washout_low_72h: float | None = None
+    prior_24h_high: float | None = None
+    high_3d: float | None = None
+    high_7d: float | None = None
+    low_7d: float | None = None
+    bar4h_open: float | None = None
+    bar4h_high: float | None = None
+    bar4h_low: float | None = None
+    bar4h_close: float | None = None
+    bar4h_quote_vol: float | None = None
+    avg_4h_vol_24h: float | None = None
+    avg_4h_vol_7d: float | None = None
+    bar4h_change_pct: float | None = None
+    bar4h_vol_mult: float | None = None
+    bar4h_vol_mult_7d: float | None = None
+    vol_24h_vs_7d_ratio: float | None = None
+    broke_3d_high: bool = False
+    broke_7d_high: bool = False
+    bar4h_ts_ms: int | None = None
+
+
+@dataclass(slots=True)
+class Stealth12hMetrics:
+    """12h price compression, 4h/12h OI expansion, and retail L/S shift metrics."""
+
+    px_change_12h_pct: float
+    range_12h_pct: float
+    oi_change_12h_pct: float
+    oi_usd_now: float
+    oi_change_4h_pct: float | None = None
+    ls_change_4h_pct: float | None = None
+    ls_change_12h_pct: float | None = None
+
+
+class MicrostructureDataClient(ABC):
+    """Abstract client for throttled multi-timeframe Binance futures context."""
+
+    @abstractmethod
+    def fetch_4h_regime(self, binance_symbol: str) -> Regime4hMetrics | None:
+        """Fetch 4H EMA20/EMA50 trend regime."""
+
+    @abstractmethod
+    def fetch_latest_15m_bar(self, binance_symbol: str) -> Bar15mMetrics | None:
+        """Fetch the latest closed 15m kline metrics."""
+
+    @abstractmethod
+    def fetch_12h_stealth_metrics(self, binance_symbol: str) -> Stealth12hMetrics | None:
+        """Fetch 12h price change, price range, and 12h OI expansion."""
+
+
+class LiveMicrostructureClient(MicrostructureDataClient):
+    """Pure-Python stdlib Binance Futures client with per-symbol TTL caching."""
+
+    def __init__(
+        self,
+        *,
+        base_url: str = "https://fapi.binance.com",
+        timeout_seconds: float = 5.0,
+        regime_ttl_seconds: float = 300.0,
+        bar15m_ttl_seconds: float = 180.0,
+        stealth_ttl_seconds: float = 300.0,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._base_url = base_url.rstrip("/")
+        self._timeout = min(float(timeout_seconds), 5.0)
+        self._regime_ttl = regime_ttl_seconds
+        self._bar15m_ttl = bar15m_ttl_seconds
+        self._stealth_ttl = stealth_ttl_seconds
+        self._clock = clock
+        self._regime_cache: dict[str, tuple[float, Regime4hMetrics | None]] = {}
+        self._bar15m_cache: dict[str, tuple[float, Bar15mMetrics | None]] = {}
+        self._stealth_cache: dict[str, tuple[float, Stealth12hMetrics | None]] = {}
+
+    def _get_json(self, path: str, params: dict[str, Any]) -> Any:
+        url = f"{self._base_url}{path}?{urllib.parse.urlencode(params)}"
+        req = urllib.request.Request(url, headers={"User-Agent": "altcoin-monitor-ms/0.1"})
+        with urllib.request.urlopen(req, timeout=self._timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
+    def fetch_4h_regime(self, binance_symbol: str) -> Regime4hMetrics | None:
+        now = self._clock()
+        cached = self._regime_cache.get(binance_symbol)
+        if cached is not None and (now - cached[0]) < self._regime_ttl:
+            return cached[1]
+        try:
+            klines = self._get_json(
+                "/fapi/v1/klines",
+                {"symbol": binance_symbol, "interval": "4h", "limit": 65},
+            )
+            closes = [float(k[4]) for k in klines if len(k) >= 5 and float(k[4]) > 0]
+            if len(closes) < 20:
+                self._regime_cache[binance_symbol] = (now, None)
+                return None
+            last_close = closes[-1]
+            ema20 = compute_ema(closes, 20)
+            ema50 = compute_ema(closes, 50)
+            if ema20 is not None and ema50 is not None:
+                if last_close > ema20 and last_close > ema50:
+                    regime = "bullish"
+                elif last_close < ema20 and last_close < ema50:
+                    regime = "bearish"
+                else:
+                    regime = "neutral"
+            elif ema20 is not None:
+                regime = "bullish" if last_close > ema20 else "bearish"
+            else:
+                regime = "neutral"
+
+            # Extract 72h washout low, 7d range/volume baseline, EMA ribbon gap, and active 4H bar.
+            ema_ribbon_gap_pct = (
+                round(abs(ema20 - ema50) / ema50 * 100.0, 2)
+                if (ema20 is not None and ema50 is not None and ema50 > 0)
+                else None
+            )
+            valid_bars = [k for k in klines if isinstance(k, list) and len(k) >= 8 and float(k[1]) > 0]
+            washout_low_72h: float | None = None
+            prior_24h_high: float | None = None
+            high_3d: float | None = None
+            high_7d: float | None = None
+            low_7d: float | None = None
+            b_o = b_h = b_l = b_c = b_qv = avg_v = avg_v7d = b_chg = b_vmult = b_vmult7d = v24_vs_7d = None
+            broke_3d = False
+            broke_7d = False
+            b_ts: int | None = None
+            if len(valid_bars) >= 8:
+                live_bar = valid_bars[-1]
+                closed_bar = valid_bars[-2]
+                live_prior6 = valid_bars[-7:-1]
+                live_avg_v = sum(float(k[7]) for k in live_prior6) / len(live_prior6)
+                live_o, live_c, live_qv = float(live_bar[1]), float(live_bar[4]), float(live_bar[7])
+                live_chg = (live_c / live_o - 1.0) * 100.0 if live_o > 0 else 0.0
+                live_vm = (live_qv / live_avg_v) if live_avg_v > 0 else 0.0
+
+                if live_chg >= 4.5 and live_vm >= 1.8:
+                    active = live_bar
+                    prior6 = live_prior6
+                    prior18 = valid_bars[-19:-1] if len(valid_bars) >= 19 else valid_bars[:-1]
+                    prior42 = valid_bars[-43:-1] if len(valid_bars) >= 43 else valid_bars[:-1]
+                    last6_incl = valid_bars[-6:]
+                else:
+                    active = closed_bar
+                    prior6 = valid_bars[-8:-2]
+                    prior18 = valid_bars[-20:-2] if len(valid_bars) >= 20 else valid_bars[:-2]
+                    prior42 = valid_bars[-44:-2] if len(valid_bars) >= 44 else valid_bars[:-2]
+                    last6_incl = valid_bars[-7:-1]
+
+                b_ts = int(active[0])
+                b_o = float(active[1])
+                b_h = float(active[2])
+                b_l = float(active[3])
+                b_c = float(active[4])
+                b_qv = float(active[7])
+                avg_v = sum(float(k[7]) for k in prior6) / len(prior6) if prior6 else None
+                avg_v7d = sum(float(k[7]) for k in prior42) / len(prior42) if prior42 else None
+                b_chg = round((b_c / b_o - 1.0) * 100.0, 2) if b_o > 0 else None
+                b_vmult = round(b_qv / avg_v, 2) if (avg_v and avg_v > 0) else None
+                b_vmult7d = round(b_qv / avg_v7d, 2) if (avg_v7d and avg_v7d > 0) else None
+                avg_24h_bar = sum(float(k[7]) for k in last6_incl) / len(last6_incl) if last6_incl else None
+                v24_vs_7d = round(avg_24h_bar / avg_v7d, 2) if (avg_24h_bar and avg_v7d and avg_v7d > 0) else None
+
+                lows18 = [float(k[3]) for k in prior18 if float(k[3]) > 0]
+                highs6 = [float(k[2]) for k in prior6 if float(k[2]) > 0]
+                highs18 = [float(k[2]) for k in prior18 if float(k[2]) > 0]
+                highs42 = [float(k[2]) for k in prior42 if float(k[2]) > 0]
+                lows42 = [float(k[3]) for k in prior42 if float(k[3]) > 0]
+                washout_low_72h = min(lows18) if lows18 else None
+                prior_24h_high = max(highs6) if highs6 else None
+                high_3d = max(highs18) if highs18 else None
+                high_7d = max(highs42) if highs42 else None
+                low_7d = min(lows42) if lows42 else None
+                broke_3d = bool(high_3d and b_c > high_3d)
+                broke_7d = bool(high_7d and b_c > high_7d)
+
+            result = Regime4hMetrics(
+                regime=regime,
+                close_price=last_close,
+                ema20=round(ema20, 8) if ema20 is not None else None,
+                ema50=round(ema50, 8) if ema50 is not None else None,
+                ema_ribbon_gap_pct=ema_ribbon_gap_pct,
+                washout_low_72h=washout_low_72h,
+                prior_24h_high=prior_24h_high,
+                high_3d=high_3d,
+                high_7d=high_7d,
+                low_7d=low_7d,
+                bar4h_open=b_o,
+                bar4h_high=b_h,
+                bar4h_low=b_l,
+                bar4h_close=b_c,
+                bar4h_quote_vol=round(b_qv, 2) if b_qv is not None else None,
+                avg_4h_vol_24h=round(avg_v, 2) if avg_v is not None else None,
+                avg_4h_vol_7d=round(avg_v7d, 2) if avg_v7d is not None else None,
+                bar4h_change_pct=b_chg,
+                bar4h_vol_mult=b_vmult,
+                bar4h_vol_mult_7d=b_vmult7d,
+                vol_24h_vs_7d_ratio=v24_vs_7d,
+                broke_3d_high=broke_3d,
+                broke_7d_high=broke_7d,
+                bar4h_ts_ms=b_ts,
+            )
+        except Exception as exc:
+            logger.debug("4H regime fetch unavailable for %s: %s", binance_symbol, exc)
+            result = cached[1] if cached is not None else None
+        self._regime_cache[binance_symbol] = (now, result)
+        return result
+
+    def fetch_latest_15m_bar(self, binance_symbol: str) -> Bar15mMetrics | None:
+        now = self._clock()
+        cached = self._bar15m_cache.get(binance_symbol)
+        if cached is not None and (now - cached[0]) < self._bar15m_ttl:
+            return cached[1]
+        try:
+            klines = self._get_json(
+                "/fapi/v1/klines",
+                {"symbol": binance_symbol, "interval": "15m", "limit": 2},
+            )
+            if not isinstance(klines, list) or len(klines) < 2:
+                self._bar15m_cache[binance_symbol] = (now, None)
+                return None
+            # klines[-2] is the most recently closed 15m bar
+            bar = klines[-2]
+            ts_ms = int(bar[0])
+            o, h, l, c, qv = float(bar[1]), float(bar[2]), float(bar[3]), float(bar[4]), float(bar[7])
+            if o <= 0 or l <= 0:
+                self._bar15m_cache[binance_symbol] = (now, None)
+                return None
+            drop_from_open = (l - o) / o * 100.0
+            body_pct = (c - o) / o * 100.0
+            body_low = min(o, c)
+            lower_wick_pct = ((body_low - l) / body_low * 100.0) if body_low > 0 else 0.0
+            span = o - l
+            recovery_ratio = ((c - l) / span) if span > 0 else 0.0
+            result = Bar15mMetrics(
+                open_time_ms=ts_ms,
+                open_price=o,
+                high_price=h,
+                low_price=l,
+                close_price=c,
+                quote_volume=qv,
+                drop_from_open_pct=round(drop_from_open, 3),
+                body_pct=round(body_pct, 3),
+                lower_wick_pct=round(lower_wick_pct, 3),
+                recovery_ratio=round(max(0.0, min(2.0, recovery_ratio)), 3),
+            )
+        except Exception as exc:
+            logger.debug("15m bar fetch unavailable for %s: %s", binance_symbol, exc)
+            result = cached[1] if cached is not None else None
+        self._bar15m_cache[binance_symbol] = (now, result)
+        return result
+
+    def fetch_12h_stealth_metrics(self, binance_symbol: str) -> Stealth12hMetrics | None:
+        now = self._clock()
+        cached = self._stealth_cache.get(binance_symbol)
+        if cached is not None and (now - cached[0]) < self._stealth_ttl:
+            return cached[1]
+        try:
+            klines = self._get_json(
+                "/fapi/v1/klines",
+                {"symbol": binance_symbol, "interval": "1h", "limit": 14},
+            )
+            oi_hist = self._get_json(
+                "/futures/data/openInterestHist",
+                {"symbol": binance_symbol, "period": "1h", "limit": 14},
+            )
+            if not isinstance(klines, list) or len(klines) < 13 or not isinstance(oi_hist, list) or len(oi_hist) < 12:
+                self._stealth_cache[binance_symbol] = (now, None)
+                return None
+            # Use closed hourly bars [-13:-1]
+            window = klines[-13:-1]
+            c_start = float(window[0][1])
+            c_end = float(window[-1][4])
+            hi = max(float(k[2]) for k in window)
+            lo = min(float(k[3]) for k in window)
+            if c_start <= 0 or lo <= 0:
+                self._stealth_cache[binance_symbol] = (now, None)
+                return None
+            px_chg = (c_end / c_start - 1.0) * 100.0
+            range_pct = (hi - lo) / lo * 100.0
+
+            oi_start = float(oi_hist[-12].get("sumOpenInterestValue") or 0.0)
+            oi_end = float(oi_hist[-1].get("sumOpenInterestValue") or 0.0)
+            if oi_start <= 0 or oi_end <= 0:
+                self._stealth_cache[binance_symbol] = (now, None)
+                return None
+            oi_chg = (oi_end / oi_start - 1.0) * 100.0
+            oi_chg_4h: float | None = None
+            if len(oi_hist) >= 5:
+                oi_4h_start = float(oi_hist[-5].get("sumOpenInterestValue") or 0.0)
+                if oi_4h_start > 0:
+                    oi_chg_4h = round((oi_end / oi_4h_start - 1.0) * 100.0, 2)
+
+            # Optional 1h Global L/S shift to detect counter-retail shorting fuel vs crowded-long traps
+            ls_chg_4h: float | None = None
+            ls_chg_12h: float | None = None
+            try:
+                ls_hist = self._get_json(
+                    "/futures/data/globalLongShortAccountRatio",
+                    {"symbol": binance_symbol, "period": "1h", "limit": 13},
+                )
+                if isinstance(ls_hist, list) and len(ls_hist) >= 5:
+                    ls_now = float(ls_hist[-1].get("longShortRatio") or 0.0)
+                    ls_4h = float(ls_hist[-5].get("longShortRatio") or 0.0)
+                    if ls_now > 0 and ls_4h > 0:
+                        ls_chg_4h = round((ls_now / ls_4h - 1.0) * 100.0, 2)
+                    if len(ls_hist) >= 12:
+                        ls_12h = float(ls_hist[-12].get("longShortRatio") or 0.0)
+                        if ls_now > 0 and ls_12h > 0:
+                            ls_chg_12h = round((ls_now / ls_12h - 1.0) * 100.0, 2)
+            except Exception:
+                pass
+
+            result = Stealth12hMetrics(
+                px_change_12h_pct=round(px_chg, 2),
+                range_12h_pct=round(range_pct, 2),
+                oi_change_12h_pct=round(oi_chg, 2),
+                oi_usd_now=round(oi_end, 2),
+                oi_change_4h_pct=oi_chg_4h,
+                ls_change_4h_pct=ls_chg_4h,
+                ls_change_12h_pct=ls_chg_12h,
+            )
+        except Exception as exc:
+            logger.debug("12h stealth metrics unavailable for %s: %s", binance_symbol, exc)
+            result = cached[1] if cached is not None else None
+        self._stealth_cache[binance_symbol] = (now, result)
+        return result
+
+
+class MicrostructureSignalProvider(SignalProvider):
+    """Injects throttled #2 (4H regime + 15m bar), #1 (12h OI compression), and #3 (OI/Vol) signals."""
+
+    def __init__(self, client: MicrostructureDataClient | None = None) -> None:
+        self.client = client or LiveMicrostructureClient()
+        self._peak_oi_vol_ratio: dict[str, float] = {}
+
+    @property
+    def name(self) -> str:
+        return "microstructure"
+
+    def collect(
+        self,
+        coin: CoinConfig,
+        snapshot: MarketSnapshot,
+        history: Sequence[MarketSnapshot],
+    ) -> dict[str, Any]:
+        # Priority #3: OI / 24h Volume Concentration Ratio
+        oi_usd = snapshot.open_interest_value or (
+            snapshot.open_interest * snapshot.price if snapshot.price > 0 else 0.0
+        )
+        oi_vol_ratio: float | None = None
+        if oi_usd > 0 and snapshot.quote_volume_24h > 0:
+            oi_vol_ratio = round(oi_usd / snapshot.quote_volume_24h, 2)
+            prev_peak = self._peak_oi_vol_ratio.get(coin.symbol, 0.0)
+            if oi_vol_ratio > prev_peak:
+                self._peak_oi_vol_ratio[coin.symbol] = oi_vol_ratio
+
+        concentration_tier = "normal"
+        if oi_vol_ratio is not None:
+            if oi_vol_ratio >= 2.0:
+                concentration_tier = "high"
+            elif oi_vol_ratio >= 1.2:
+                concentration_tier = "elevated"
+
+        # Priority #2: 4H Trend Regime + latest closed 15m bar
+        regime_4h = self.client.fetch_4h_regime(coin.binance_symbol)
+        bar15m = self.client.fetch_latest_15m_bar(coin.binance_symbol)
+        bar15m_class = "none"
+        if bar15m is not None:
+            if (
+                bar15m.drop_from_open_pct <= -3.0
+                and bar15m.recovery_ratio >= 0.60
+                and bar15m.lower_wick_pct >= 2.0
+            ):
+                bar15m_class = "shakeout_recovery"
+            elif bar15m.body_pct <= -3.0 and bar15m.recovery_ratio < 0.25:
+                bar15m_class = "solid_breakdown"
+
+        # Priority #1: 12h Stealth OI Compression
+        stealth = self.client.fetch_12h_stealth_metrics(coin.binance_symbol)
+
+        out: dict[str, Any] = {
+            "oi_to_24h_vol_ratio": oi_vol_ratio,
+            "peak_oi_to_24h_vol_ratio": self._peak_oi_vol_ratio.get(coin.symbol),
+            "concentration_tier": concentration_tier,
+            "regime_4h": regime_4h.regime if regime_4h is not None else "unknown",
+            "ema20_4h": regime_4h.ema20 if regime_4h is not None else None,
+            "ema50_4h": regime_4h.ema50 if regime_4h is not None else None,
+            "bar15m_classification": bar15m_class,
+        }
+        if regime_4h is not None:
+            out.update(
+                {
+                    "ema_ribbon_gap_pct": regime_4h.ema_ribbon_gap_pct,
+                    "washout_low_72h": regime_4h.washout_low_72h,
+                    "prior_24h_high": regime_4h.prior_24h_high,
+                    "high_3d": regime_4h.high_3d,
+                    "high_7d": regime_4h.high_7d,
+                    "low_7d": regime_4h.low_7d,
+                    "bar4h_open": regime_4h.bar4h_open,
+                    "bar4h_high": regime_4h.bar4h_high,
+                    "bar4h_low": regime_4h.bar4h_low,
+                    "bar4h_close": regime_4h.bar4h_close,
+                    "bar4h_quote_vol": regime_4h.bar4h_quote_vol,
+                    "avg_4h_vol_24h": regime_4h.avg_4h_vol_24h,
+                    "avg_4h_vol_7d": regime_4h.avg_4h_vol_7d,
+                    "bar4h_change_pct": regime_4h.bar4h_change_pct,
+                    "bar4h_vol_mult": regime_4h.bar4h_vol_mult,
+                    "bar4h_vol_mult_7d": regime_4h.bar4h_vol_mult_7d,
+                    "vol_24h_vs_7d_ratio": regime_4h.vol_24h_vs_7d_ratio,
+                    "broke_3d_high": regime_4h.broke_3d_high,
+                    "broke_7d_high": regime_4h.broke_7d_high,
+                    "bar4h_ts_ms": regime_4h.bar4h_ts_ms,
+                }
+            )
+        if bar15m is not None:
+            out.update(
+                {
+                    "bar15m_ts_ms": bar15m.open_time_ms,
+                    "bar15m_drop_from_open_pct": bar15m.drop_from_open_pct,
+                    "bar15m_body_pct": bar15m.body_pct,
+                    "bar15m_lower_wick_pct": bar15m.lower_wick_pct,
+                    "bar15m_recovery_ratio": bar15m.recovery_ratio,
+                }
+            )
+        if stealth is not None:
+            out.update(
+                {
+                    "px_change_12h_pct": stealth.px_change_12h_pct,
+                    "range_12h_pct": stealth.range_12h_pct,
+                    "oi_change_12h_pct": stealth.oi_change_12h_pct,
+                    "oi_usd_12h_now": stealth.oi_usd_now,
+                    "oi_change_4h_pct": stealth.oi_change_4h_pct,
+                    "ls_change_4h_pct": stealth.ls_change_4h_pct,
+                    "ls_change_12h_pct": stealth.ls_change_12h_pct,
+                }
+            )
+        return out
+
+
+class ShakeoutVsBreakdownRule(AnomalyRule):
+    """Priority #2: Regime-gated 15m Shakeout V-Recovery vs. Solid Breakdown rule.
+
+    Empirical finding across cohort & active perp pairs:
+    - 15m deep-wick V-recovery has high forward expectancy ONLY inside bullish/constructive
+      4H structure (and clean on-chain flows); in bearish downtrends it traps knife-catchers.
+    - Solid 15m breakdown bars with poor recovery in bearish or elevated zones signal real dumps.
+    """
+
+    def __init__(self) -> None:
+        self._last_alerted_bar_ts: dict[str, int] = {}
+
+    @property
+    def name(self) -> str:
+        return "shakeout_vs_breakdown"
+
+    def evaluate(
+        self,
+        snapshot: MarketSnapshot,
+        history: Sequence[MarketSnapshot],
+        thresholds: Layer1Thresholds,
+        coin: CoinConfig,
+    ) -> AnomalyHit | None:
+        ms = snapshot.extra_signals.get("microstructure")
+        if not isinstance(ms, dict):
+            return None
+        bar_ts = ms.get("bar15m_ts_ms")
+        bar_class = str(ms.get("bar15m_classification") or "none")
+        if not isinstance(bar_ts, int) or bar_class == "none":
+            return None
+        if self._last_alerted_bar_ts.get(coin.symbol) == bar_ts:
+            return None
+
+        regime = str(ms.get("regime_4h") or "unknown")
+        drop_pct = float(ms.get("bar15m_drop_from_open_pct") or 0.0)
+        body_pct = float(ms.get("bar15m_body_pct") or 0.0)
+        wick_pct = float(ms.get("bar15m_lower_wick_pct") or 0.0)
+        rec_ratio = float(ms.get("bar15m_recovery_ratio") or 0.0)
+
+        # Check on-chain cleanliness (never flag bullish shakeout during active CEX dump/split)
+        onchain = snapshot.extra_signals.get("onchain_flow")
+        onchain_dump_risk = bool(
+            isinstance(onchain, dict)
+            and (
+                float(onchain.get("cex_inflow_usd") or 0.0) >= 50_000.0
+                or int(onchain.get("max_split_recipients") or 0) >= 3
+            )
+        )
+
+        cx = snapshot.extra_signals.get("cross_exchange_spot")
+        external_spot_dumping = (
+            isinstance(cx, dict)
+            and float(cx.get("effective_premium_pct") or 0.0) >= 4.0
+        )
+
+        # Case A: Regime-gated Bullish Shakeout V-Recovery
+        if bar_class == "shakeout_recovery":
+            constructive_regime = (
+                regime == "bullish"
+                or (
+                    regime == "neutral"
+                    and snapshot.smart_money_net_24h_usd is not None
+                    and snapshot.smart_money_net_24h_usd > 0
+                )
+            )
+            sm_not_bleeding = (
+                snapshot.smart_money_net_1h_usd is None
+                or snapshot.smart_money_net_1h_usd > -100_000.0
+            )
+            taker_ok = (
+                snapshot.taker_buy_sell_ratio is None
+                or snapshot.taker_buy_sell_ratio >= 0.90
+            )
+            if constructive_regime and sm_not_bleeding and taker_ok and not onchain_dump_risk and not external_spot_dumping:
+                self._last_alerted_bar_ts[coin.symbol] = bar_ts
+                return AnomalyHit(
+                    rule_name="shakeout_recovery",
+                    metric="bar15m_lower_wick_pct",
+                    current_value=wick_pct,
+                    baseline_value=0.0,
+                    threshold=3.0,
+                    severity="high" if abs(drop_pct) >= 4.5 else "medium",
+                    description=(
+                        f"15m shakeout V-recovery in {regime} 4H regime: "
+                        f"flushed {drop_pct:.2f}% then recovered {rec_ratio * 100:.0f}% "
+                        f"(lower wick {wick_pct:.2f}%, body {body_pct:+.2f}%)"
+                    ),
+                    metadata={
+                        "regime_4h": regime,
+                        "drop_from_open_pct": drop_pct,
+                        "recovery_ratio": rec_ratio,
+                        "lower_wick_pct": wick_pct,
+                        "body_pct": body_pct,
+                        "bar15m_ts_ms": bar_ts,
+                    },
+                )
+            return None
+
+        # Case B: Solid Breakdown (no meaningful recovery) in bearish or elevated zone
+        if bar_class == "solid_breakdown":
+            price_mult_30d = (
+                snapshot.price / snapshot.low_30d
+                if snapshot.low_30d is not None and snapshot.low_30d > 0
+                else None
+            )
+            prev = history[-1] if history else None
+            oi_drop = (
+                ((snapshot.open_interest - prev.open_interest) / prev.open_interest * 100.0)
+                if prev is not None and prev.open_interest > 0
+                else None
+            )
+            confirmed = (
+                regime == "bearish"
+                or (price_mult_30d is not None and price_mult_30d >= 2.2)
+                or (oi_drop is not None and oi_drop <= -1.5)
+                or (snapshot.taker_buy_sell_ratio is not None and snapshot.taker_buy_sell_ratio <= 0.70)
+            )
+            if confirmed:
+                self._last_alerted_bar_ts[coin.symbol] = bar_ts
+                return AnomalyHit(
+                    rule_name="solid_breakdown",
+                    metric="bar15m_body_pct",
+                    current_value=body_pct,
+                    baseline_value=0.0,
+                    threshold=-3.0,
+                    severity="high" if body_pct <= -4.5 else "medium",
+                    description=(
+                        f"15m solid breakdown ({body_pct:+.2f}%, recovery only {rec_ratio * 100:.0f}%) "
+                        f"in {regime} 4H regime"
+                    ),
+                    metadata={
+                        "regime_4h": regime,
+                        "body_pct": body_pct,
+                        "recovery_ratio": rec_ratio,
+                        "price_mult_30d": round(price_mult_30d, 2) if price_mult_30d else None,
+                        "bar15m_ts_ms": bar_ts,
+                    },
+                )
+        return None
+
+
+class StealthOICompressionRule(AnomalyRule):
+    """Priority #1: Detects 12h flat-price consolidation + quiet OI buildup (volatility squeeze)."""
+
+    def __init__(
+        self,
+        *,
+        max_abs_px_change_pct: float = 5.0,
+        max_range_12h_pct: float = 12.0,
+        min_oi_change_12h_pct: float = 15.0,
+        min_oi_usd: float = 1_500_000.0,
+        cooldown_seconds: float = 24 * 3600.0,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self.max_abs_px_change_pct = max_abs_px_change_pct
+        self.max_range_12h_pct = max_range_12h_pct
+        self.min_oi_change_12h_pct = min_oi_change_12h_pct
+        self.min_oi_usd = min_oi_usd
+        self.cooldown_seconds = cooldown_seconds
+        self._clock = clock
+        self._last_fired: dict[str, float] = {}
+
+    @property
+    def name(self) -> str:
+        return "stealth_oi_compression"
+
+    def evaluate(
+        self,
+        snapshot: MarketSnapshot,
+        history: Sequence[MarketSnapshot],
+        thresholds: Layer1Thresholds,
+        coin: CoinConfig,
+    ) -> AnomalyHit | None:
+        ms = snapshot.extra_signals.get("microstructure")
+        if not isinstance(ms, dict):
+            return None
+        px12 = ms.get("px_change_12h_pct")
+        rng12 = ms.get("range_12h_pct")
+        oi12 = ms.get("oi_change_12h_pct")
+        oi_usd = float(ms.get("oi_usd_12h_now") or snapshot.open_interest_value or 0.0)
+        if px12 is None or rng12 is None or oi12 is None:
+            return None
+
+        if abs(float(px12)) > self.max_abs_px_change_pct:
+            return None
+        if float(rng12) > self.max_range_12h_pct:
+            return None
+        if float(oi12) < self.min_oi_change_12h_pct:
+            return None
+        if oi_usd < self.min_oi_usd:
+            return None
+
+        now = self._clock()
+        last = self._last_fired.get(coin.symbol)
+        if last is not None and (now - last) < self.cooldown_seconds:
+            return None
+
+        self._last_fired[coin.symbol] = now
+        return AnomalyHit(
+            rule_name="stealth_oi_compression",
+            metric="oi_change_12h_pct",
+            current_value=float(oi12),
+            baseline_value=0.0,
+            threshold=self.min_oi_change_12h_pct,
+            severity="high" if float(oi12) >= 22.0 else "medium",
+            description=(
+                f"12h stealth OI buildup +{float(oi12):.1f}% while price stayed compressed "
+                f"({float(px12):+.1f}%, 12h range {float(rng12):.1f}%, OI ${oi_usd / 1e6:.2f}M)"
+            ),
+            metadata={
+                "px_change_12h_pct": float(px12),
+                "range_12h_pct": float(rng12),
+                "oi_change_12h_pct": float(oi12),
+                "oi_usd": oi_usd,
+                "regime_4h": ms.get("regime_4h"),
+                "oi_to_24h_vol_ratio": ms.get("oi_to_24h_vol_ratio"),
+            },
+        )
+
+
+class ConcentrationFundingRule(AnomalyRule):
+    """Priority #3: Extreme funding inflections & high-concentration (OI/24hVol) ignition."""
+
+    def __init__(
+        self,
+        *,
+        extreme_pos_funding: float = 0.0006,  # +0.06% (~65.7% annualized)
+        extreme_neg_funding: float = -0.0003,  # -0.03% (~-32.8% annualized)
+        cooldown_seconds: float = 4 * 3600.0,
+        clock: Callable[[], float] | None = None,
+        state_path: Path | None = None,
+    ) -> None:
+        self.extreme_pos_funding = extreme_pos_funding
+        self.extreme_neg_funding = extreme_neg_funding
+        self.cooldown_seconds = cooldown_seconds
+        self.state_path = state_path
+        self._clock: Callable[[], float] = clock or (time.time if state_path is not None else time.monotonic)
+        self._last_fired: dict[tuple[str, str], float] = {}
+        self._load_state()
+
+    def _load_state(self) -> None:
+        if self.state_path is None or not self.state_path.exists():
+            return
+        try:
+            raw = json.loads(self.state_path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                for k, v in raw.items():
+                    if "|" in k:
+                        sym, kind = k.split("|", 1)
+                        self._last_fired[(sym, kind)] = float(v)
+        except Exception as exc:
+            logger.debug("Failed to load microstructure cooldown state: %s", exc)
+
+    def _save_state(self) -> None:
+        if self.state_path is None:
+            return
+        try:
+            self.state_path.parent.mkdir(parents=True, exist_ok=True)
+            serializable = {f"{sym}|{kind}": ts for (sym, kind), ts in self._last_fired.items()}
+            self.state_path.write_text(json.dumps(serializable, indent=2), encoding="utf-8")
+        except Exception as exc:
+            logger.debug("Failed to save microstructure cooldown state: %s", exc)
+
+    @property
+    def name(self) -> str:
+        return "concentration_funding"
+
+    def _can_fire(self, symbol: str, kind: str) -> bool:
+        now = self._clock()
+        last = self._last_fired.get((symbol, kind))
+        if last is not None and (now - last) < self.cooldown_seconds:
+            return False
+        self._last_fired[(symbol, kind)] = now
+        self._save_state()
+        return True
+
+    def evaluate(
+        self,
+        snapshot: MarketSnapshot,
+        history: Sequence[MarketSnapshot],
+        thresholds: Layer1Thresholds,
+        coin: CoinConfig,
+    ) -> AnomalyHit | None:
+        ms = snapshot.extra_signals.get("microstructure")
+        oi_vol = ms.get("oi_to_24h_vol_ratio") if isinstance(ms, dict) else None
+        peak_oi_vol = ms.get("peak_oi_to_24h_vol_ratio") if isinstance(ms, dict) else None
+
+        # 1) High-concentration ignition: previously coiled >=2.0x OI/24hVol and now volume breaking out
+        if (
+            peak_oi_vol is not None
+            and oi_vol is not None
+            and float(peak_oi_vol) >= 2.0
+            and float(oi_vol) <= float(peak_oi_vol) * 0.65
+            and snapshot.interval_volume is not None
+            and snapshot.interval_volume >= thresholds.min_interval_volume_usd
+            and self._can_fire(coin.symbol, "concentration_ignition")
+        ):
+            return AnomalyHit(
+                rule_name="concentration_ignition",
+                metric="oi_to_24h_vol_ratio",
+                current_value=float(oi_vol),
+                baseline_value=float(peak_oi_vol),
+                threshold=2.0,
+                severity="high",
+                description=(
+                    f"High-concentration coil igniting: OI/24hVol dropped from "
+                    f"{float(peak_oi_vol):.2f}x -> {float(oi_vol):.2f}x on fresh turnover"
+                ),
+                metadata={
+                    "peak_oi_to_24h_vol_ratio": float(peak_oi_vol),
+                    "oi_to_24h_vol_ratio": float(oi_vol),
+                },
+            )
+
+        # 2) Extreme positive funding (overcrowded longs)
+        # Always alert at >= +0.08%; for +0.06%..+0.08% require real heat/crowding context
+        # so sleepy sideways coins drifting at -2% with +0.0605% do not spam every 4 hours.
+        fr = snapshot.funding_rate
+        oi12_pos = ms.get("oi_change_12h_pct") if isinstance(ms, dict) else None
+        mult_30d = (
+            (snapshot.price / snapshot.low_30d)
+            if (snapshot.low_30d is not None and snapshot.low_30d > 0)
+            else None
+        )
+        pos_funding_hot_ctx = (
+            (fr is not None and fr >= 0.0008)
+            or (snapshot.price_change_pct_24h is not None and snapshot.price_change_pct_24h >= 8.0)
+            or (mult_30d is not None and mult_30d >= 1.8)
+            or (oi12_pos is not None and float(oi12_pos) >= 8.0)
+            or (snapshot.smart_money_net_1h_usd is not None and snapshot.smart_money_net_1h_usd <= -50_000.0)
+        )
+        if fr is not None and fr >= self.extreme_pos_funding and pos_funding_hot_ctx:
+            if self._can_fire(coin.symbol, "funding_extreme_high"):
+                fr_pct = fr * 100.0
+                ann = fr_pct * 3 * 365
+                return AnomalyHit(
+                    rule_name="funding_extreme_high",
+                    metric="funding_rate_pct",
+                    current_value=round(fr_pct, 4),
+                    baseline_value=0.01,
+                    threshold=round(self.extreme_pos_funding * 100.0, 4),
+                    severity="high" if fr >= 0.0010 else "medium",
+                    description=(
+                        f"Extreme positive funding {fr_pct:+.4f}% (ann. {ann:+.1f}%)"
+                        + (f" with OI/24hVol {oi_vol:.2f}x" if oi_vol is not None else "")
+                    ),
+                    metadata={
+                        "funding_rate_pct": round(fr_pct, 4),
+                        "funding_annualized_pct": round(ann, 1),
+                        "oi_to_24h_vol_ratio": oi_vol,
+                    },
+                )
+
+        # 3) Extreme negative funding with real capital spark (short-squeeze fuel)
+        # Guards: suppress when external spot is dumping well below Binance perp,
+        # OR when negative funding is static with tiny inflow and flat OI.
+        cx = snapshot.extra_signals.get("cross_exchange_spot")
+        external_spot_dumping = (
+            isinstance(cx, dict)
+            and float(cx.get("effective_premium_pct") or 0.0) >= 4.0
+        )
+        oi12 = ms.get("oi_change_12h_pct") if isinstance(ms, dict) else None
+        regime_4h = str(ms.get("regime_4h") or "unknown") if isinstance(ms, dict) else "unknown"
+        has_spark = (
+            (fr is not None and fr <= -0.0010)
+            or (oi12 is not None and float(oi12) >= 5.0)
+            or (snapshot.smart_money_net_1h_usd is not None and snapshot.smart_money_net_1h_usd >= 50_000.0)
+            or (snapshot.smart_money_net_24h_usd is not None and snapshot.smart_money_net_24h_usd >= 50_000.0)
+        )
+        if (
+            fr is not None
+            and fr <= self.extreme_neg_funding
+            and regime_4h != "bearish"
+            and not external_spot_dumping
+            and has_spark
+            and (snapshot.smart_money_net_24h_usd is None or snapshot.smart_money_net_24h_usd >= 0)
+        ):
+            if self._can_fire(coin.symbol, "funding_squeeze_fuel"):
+                fr_pct = fr * 100.0
+                ann = fr_pct * 3 * 365
+                return AnomalyHit(
+                    rule_name="funding_squeeze_fuel",
+                    metric="funding_rate_pct",
+                    current_value=round(fr_pct, 4),
+                    baseline_value=0.0,
+                    threshold=round(self.extreme_neg_funding * 100.0, 4),
+                    severity="high" if fr <= -0.0005 else "medium",
+                    description=(
+                        f"Extreme negative funding {fr_pct:+.4f}% (ann. {ann:+.1f}%) — short-squeeze fuel"
+                    ),
+                    metadata={
+                        "funding_rate_pct": round(fr_pct, 4),
+                        "funding_annualized_pct": round(ann, 1),
+                        "oi_to_24h_vol_ratio": oi_vol,
+                    },
+                )
+
+        return None
+
+
+class ShortCostBreakoutRule(AnomalyRule):
+    """Detects fresh upward breakout above Smart Money short whales' average entry price.
+
+    When meaningful short-whale positions get pushed underwater simultaneously
+    with supportive funding, net inflows, or aggressive buying, forced short
+    covering often accelerates the launch leg.
+    """
+
+    def __init__(
+        self,
+        *,
+        min_short_whales: int = 10,
+        min_short_notional_usd: float = 150_000.0,
+        cooldown_seconds: float = 4 * 3600.0,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self.min_short_whales = min_short_whales
+        self.min_short_notional_usd = min_short_notional_usd
+        self.cooldown_seconds = cooldown_seconds
+        self._clock = clock
+        self._last_fired: dict[str, float] = {}
+
+    @property
+    def name(self) -> str:
+        return "short_cost_breakout"
+
+    def evaluate(
+        self,
+        snapshot: MarketSnapshot,
+        history: Sequence[MarketSnapshot],
+        thresholds: Layer1Thresholds,
+        coin: CoinConfig,
+    ) -> AnomalyHit | None:
+        if not history:
+            return None
+        s_avg = snapshot.whale_short_avg_price
+        if s_avg is None or s_avg <= 0 or snapshot.price <= 0:
+            return None
+        prev = history[-1]
+        # Require a fresh upward crossing from <= short avg cost to > short avg cost
+        if not (prev.price <= s_avg < snapshot.price):
+            return None
+
+        if (snapshot.whale_short_count or 0) < self.min_short_whales:
+            return None
+        short_notional = (snapshot.whale_short_qty or 0.0) * snapshot.price
+        if short_notional < self.min_short_notional_usd:
+            return None
+
+        # Confirmation: at least one supportive tailwind (low/neg funding, SM inflow, or taker buy)
+        confirmed = (
+            (snapshot.funding_rate is not None and snapshot.funding_rate <= 0.0001)
+            or (snapshot.smart_money_net_1h_usd is not None and snapshot.smart_money_net_1h_usd > 0)
+            or (snapshot.smart_money_net_24h_usd is not None and snapshot.smart_money_net_24h_usd > 0)
+            or (snapshot.taker_buy_sell_ratio is not None and snapshot.taker_buy_sell_ratio >= 1.15)
+        )
+        if not confirmed:
+            return None
+
+        now = self._clock()
+        last = self._last_fired.get(coin.symbol)
+        if last is not None and (now - last) < self.cooldown_seconds:
+            return None
+        self._last_fired[coin.symbol] = now
+
+        above_pct = (snapshot.price / s_avg - 1.0) * 100.0
+        return AnomalyHit(
+            rule_name="short_cost_breakout",
+            metric="price_vs_whale_short_avg",
+            current_value=round(above_pct, 2),
+            baseline_value=s_avg,
+            threshold=0.0,
+            severity="high",
+            description=(
+                f"Price broke above Smart Money short-whale avg entry {s_avg:.6g} "
+                f"({prev.price:.6g} -> {snapshot.price:.6g}, {snapshot.whale_short_count} shorts "
+                f"~${short_notional / 1e4:.1f}w pushed underwater)"
+            ),
+            metadata={
+                "whale_short_avg_price": s_avg,
+                "whale_short_count": snapshot.whale_short_count,
+                "short_notional_usd": round(short_notional, 2),
+                "above_pct": round(above_pct, 2),
+            },
+        )

@@ -11,9 +11,11 @@ from pathlib import Path
 _TZ_BEIJING = timezone(timedelta(hours=8))
 
 from config.settings import Layer3Config
+from layer3.card_renderer import build_alert_card_html, prune_old_cards, render_html_to_png
+from layer3.channels import AlertChannel, PlaceholderAlertChannel
 from layer3.cooldown import CooldownManager
-from layer3.imessage import AlertChannel, IMessagePlaceholderChannel
-from utils.models import AlertDecision, Layer2Judgment, TriggerEvent, utc_now
+from layer3.telegram import TelegramAlertChannel
+from utils.models import AlertDecision, Layer2Judgment, MarketSnapshot, TriggerEvent, utc_now
 
 logger = logging.getLogger(__name__)
 
@@ -47,8 +49,22 @@ class Layer3AlertManager:
             state_path=None if dry_run else config.cooldown_state_path,
             now_fn=now_fn,
         )
-        self.channel = channel or IMessagePlaceholderChannel(config)
+        self.telegram_channel: TelegramAlertChannel | None = None
+        if channel is not None:
+            self.channel = channel
+            if isinstance(channel, TelegramAlertChannel):
+                self.telegram_channel = channel
+        else:
+            self.channel = self._build_default_channel(config)
         self.decision_log_path: Path | None = config.decision_log_path
+
+    def _build_default_channel(self, config: Layer3Config) -> AlertChannel:
+        """Select Telegram delivery when configured, otherwise placeholder logging."""
+        if config.telegram_enabled and config.telegram_bot_token.strip():
+            tg = TelegramAlertChannel(config)
+            self.telegram_channel = tg
+            return tg
+        return PlaceholderAlertChannel(config)
 
     def cooldown_key_and_minutes(self, symbol: str, priority: str) -> tuple[str, int]:
         """Return the cooldown storage key and window (minutes) for a given tier.
@@ -131,7 +147,10 @@ class Layer3AlertManager:
         if rule == "onchain_split":
             n = int(meta.get("recipients", 0))
             pct = meta.get("supply_pct", 0.0)
-            return f"链上大户打散转出到{n}个地址({pct:.2f}%)"
+            return f"链上大户打散转出到{n}个地址({pct:.2f}%，尚未进所)"
+        if rule == "onchain_redistribute":
+            usd = meta.get("usd", 0.0)
+            return f"链上换地址转新钱包(约{Layer3AlertManager._fmt_usd(usd)}，尚未进所/卖池)"
         if rule == "onchain_large_transfer":
             pct = meta.get("supply_pct", 0.0)
             usd = meta.get("usd", 0.0)
@@ -142,6 +161,52 @@ class Layer3AlertManager:
         if rule == "risk_pivot_warning":
             score = meta.get("score", "?")
             return f"潜在顶部拐点风险抬头(风险分{score})"
+        if rule == "shakeout_recovery":
+            drop = abs(float(meta.get("drop_from_open_pct") or 0.0))
+            rec = round(float(meta.get("recovery_ratio") or 0.0) * 100.0)
+            return f"15m急砸-{drop:.1f}%后V反收回{rec}%(疑似洗盘)"
+        if rule == "solid_breakdown":
+            body = float(meta.get("body_pct") or 0.0)
+            return f"15m实心破位{body:+.1f}%(无明显下影收回)"
+        if rule == "stealth_oi_compression":
+            oi12 = float(meta.get("oi_change_12h_pct") or 0.0)
+            px12 = float(meta.get("px_change_12h_pct") or 0.0)
+            return f"12h横盘({px12:+.1f}%)静默堆OI({oi12:+.1f}%)"
+        if rule == "concentration_ignition":
+            pk = float(meta.get("peak_oi_to_24h_vol_ratio") or 0.0)
+            cur = float(meta.get("oi_to_24h_vol_ratio") or 0.0)
+            return f"高控盘火药桶放量点火(OI/Vol {pk:.1f}x→{cur:.1f}x)"
+        if rule == "funding_extreme_high":
+            fr = float(meta.get("funding_rate_pct") or 0.0)
+            return f"资金费率极端偏高({fr:+.3f}%，警惕洗多)"
+        if rule == "funding_squeeze_fuel":
+            fr = float(meta.get("funding_rate_pct") or 0.0)
+            return f"极端负资费({fr:+.3f}%，空头付高费具逼空燃料)"
+        if rule == "short_cost_breakout":
+            s_avg = float(meta.get("whale_short_avg_price") or 0.0)
+            cnt = int(meta.get("whale_short_count") or 0)
+            return f"放量打穿空头巨鲸均价(${s_avg:.6g}，{cnt}空头转水下)"
+        if rule == "milestone_cycle_multiple":
+            lbl = str(meta.get("milestone_label_zh") or "阶段翻倍目标")
+            mult = float(meta.get("curr_mult") or 0.0)
+            return f"触达{lbl}(较90日低点已涨{mult:.1f}x)"
+        if rule == "milestone_90d_high":
+            hi = float(meta.get("high_90d") or 0.0)
+            return f"触达90日前高目标区(${hi:.6g}附近，关注突破或止盈)"
+        if rule == "cross_exchange_spot_dump":
+            venue = str(meta.get("lead_venue") or "外所现货")
+            prem = float(meta.get("effective_premium_pct") or 0.0)
+            return f"外所现货砸盘折价({venue}较合约低{prem:.1f}%，严防合约补跌)"
+        if rule == "cross_exchange_spot_divergence":
+            venue = str(meta.get("lead_venue") or "外所现货")
+            prem = float(meta.get("effective_premium_pct") or 0.0)
+            return f"跨所现货折价预警({venue}较合约低{prem:.1f}%)"
+        if rule == "launch_ignition":
+            conf = meta.get("confidence_pct", meta.get("score", "?"))
+            return f"主升确认·逼空点火(置信度{conf}%)"
+        if rule == "launch_pre_liftoff":
+            conf = meta.get("confidence_pct", meta.get("score", "?"))
+            return f"即将起飞·首枪突破(置信度{conf}%)"
         return "出现异常波动"
 
     @staticmethod
@@ -194,37 +259,30 @@ class Layer3AlertManager:
         dt = datetime.fromtimestamp(ts_ms / 1000.0, tz=timezone.utc).astimezone(_TZ_BEIJING)
         return dt.strftime("%H:%M")
 
-    def format_alert_message(self, event: TriggerEvent, judgment: Layer2Judgment) -> str:
-        """Build a structured, easy-to-scan Chinese alert covering whale sample,
-        liquidations, funding, OI reference, plain-language summary, and data notes."""
-        snap = event.snapshot
-        delta = event.extra_context.get("metrics_delta") or {}
-        sentiment_map = {
-            "bullish": "偏涨",
-            "bearish": "偏跌",
-            "neutral": "震荡",
-            "unknown": "关注",
-        }
-        direction = sentiment_map.get(judgment.sentiment, "关注")
+    def format_snapshot_report(
+        self,
+        symbol: str,
+        snap: MarketSnapshot,
+        *,
+        delta: dict | None = None,
+        risk: dict | None = None,
+        tier: str = "P2",
+        title: str | None = None,
+        summary_line: str | None = None,
+        trigger_line: str | None = None,
+    ) -> str:
+        """Build the structured Chinese report shared by live alerts and on-demand queries."""
+        delta = delta or {}
+        risk = risk or {}
+        tier_u = (tier or "P2").upper()
         fetch_bj = snap.timestamp.astimezone(_TZ_BEIJING)
         fetch_str = fetch_bj.strftime("%m-%d %H:%M:%S")
         ref_price = snap.ref_minute_price or snap.price
-
-        # Plain-Chinese trigger summary + LLM verdict
-        changes: list[str] = []
-        for hit in event.anomalies:
-            text = self._plain_chinese_anomaly(hit)
-            if text not in changes:
-                changes.append(text)
-        change_str = "，".join(changes) if changes else "出现异动"
         chg24 = (
             f"（24h {snap.price_change_pct_24h:+.1f}%）"
             if snap.price_change_pct_24h is not None
             else ""
         )
-        reason = judgment.reason.strip()
-        if len(reason) > 60:
-            reason = reason[:57].rstrip() + "..."
 
         # 2 & 3. Whale long/short sample
         long_line = self._fmt_side_line(
@@ -318,7 +376,7 @@ class Layer3AlertManager:
                 f"空头 {self._fmt_usd(snap.liq_short_usd)}（有效 {cov}/{win_m}分钟）"
             )
 
-        # Funding rate + active session context (16:00-24:00 Beijing = 08-16 UTC)
+        # Funding rate
         if snap.funding_rate is not None:
             fr_pct = snap.funding_rate * 100.0
             fr_ann = fr_pct * 3 * 365
@@ -366,51 +424,101 @@ class Layer3AlertManager:
             f"爆仓为WS部分覆盖｜{session_tag}"
         )
 
-        # Optional on-chain flow summary line when present on the snapshot
+        # Optional on-chain flow summary line (strictly separating realized vs redistributed vs internal)
         onchain_sig = snap.extra_signals.get("onchain_flow")
         onchain_line: str | None = None
         if isinstance(onchain_sig, dict) and onchain_sig:
+            w24 = onchain_sig.get("window_24h") if isinstance(onchain_sig.get("window_24h"), dict) else {}
             oc_parts: list[str] = []
-            if float(onchain_sig.get("cex_inflow_usd") or 0) > 0:
-                oc_parts.append(
-                    f"充交易所 {onchain_sig.get('cex_inflow_pct')}% (约{self._fmt_usd(onchain_sig.get('cex_inflow_usd'))})"
-                )
-            if float(onchain_sig.get("cex_outflow_usd") or 0) > 0:
-                oc_parts.append(
-                    f"提交易所 {onchain_sig.get('cex_outflow_pct')}% (约{self._fmt_usd(onchain_sig.get('cex_outflow_usd'))})"
-                )
+            r1 = float(onchain_sig.get("realized_1h_usd", onchain_sig.get("cex_inflow_usd") or 0))
+            d1 = float(onchain_sig.get("redistributed_1h_usd") or 0)
+            e1 = float(onchain_sig.get("external_inflow_1h_usd", onchain_sig.get("cex_outflow_usd") or 0))
+            sh1 = float(onchain_sig.get("internal_shuffle_1h_usd") or 0)
+            if r1 > 0:
+                oc_parts.append(f"已变现(进所/卖池) 约{self._fmt_usd(r1)}")
+            if d1 > 0:
+                oc_parts.append(f"换地址(未变现) 约{self._fmt_usd(d1)}")
+            if e1 > 0:
+                oc_parts.append(f"外部吸筹/提所 约{self._fmt_usd(e1)}")
+            if sh1 > 0:
+                oc_parts.append(f"内部搬家 {self._fmt_usd(sh1)}(已过滤)")
             if int(onchain_sig.get("max_split_recipients") or 0) >= 3:
                 oc_parts.append(f"打散至{onchain_sig.get('max_split_recipients')}地址")
-            if not oc_parts and onchain_sig.get("large_transfers"):
-                top = onchain_sig["large_transfers"][0]
+            if not oc_parts and w24 and (
+                float(w24.get("realized_usd") or 0) > 0
+                or float(w24.get("redistributed_usd") or 0) > 0
+                or float(w24.get("external_inflow_usd") or 0) > 0
+            ):
                 oc_parts.append(
-                    f"大额转出 {top.get('supply_pct')}% (约{self._fmt_usd(top.get('est_usd'))})"
+                    f"24h 已变现 {self._fmt_usd(w24.get('realized_usd'))}｜"
+                    f"换地址 {self._fmt_usd(w24.get('redistributed_usd'))}｜"
+                    f"外部收 {self._fmt_usd(w24.get('external_inflow_usd'))}"
                 )
             if oc_parts:
                 onchain_line = f"▸ 链上资金({str(onchain_sig.get('chain','')).upper()})：" + "｜".join(oc_parts)
 
-        tier = (event.priority or "P2").upper()
-        risk = event.extra_context.get("risk_assessment") or {}
-        if tier == "P0":
-            header = f"【🚨 {event.symbol} 高危·疑似派发砸盘】"
-        elif tier == "P1":
-            header = f"【⚠️ {event.symbol} 拐点警惕·{direction}】"
-        else:
-            header = f"【{event.symbol} 异动·{direction}】"
+        # Optional microstructure line (4H regime, OI/24hVol concentration, 12h OI compression)
+        ms_sig = snap.extra_signals.get("microstructure")
+        ms_line: str | None = None
+        oi_vol_ratio_live = (
+            round(oi_usd / snap.quote_volume_24h, 2)
+            if oi_usd and snap.quote_volume_24h > 0
+            else None
+        )
+        ms_parts: list[str] = []
+        if isinstance(ms_sig, dict) and ms_sig:
+            reg_map = {"bullish": "4H多头", "bearish": "4H空头", "neutral": "4H震荡"}
+            reg_lbl = reg_map.get(str(ms_sig.get("regime_4h") or ""), "")
+            if reg_lbl:
+                ms_parts.append(reg_lbl)
+            ratio_v = ms_sig.get("oi_to_24h_vol_ratio")
+            if ratio_v is None:
+                ratio_v = oi_vol_ratio_live
+            if ratio_v is not None:
+                r_f = float(ratio_v)
+                c_tag = "🔥高控盘" if r_f >= 2.0 else ("偏高" if r_f >= 1.2 else "正常")
+                ms_parts.append(f"控盘度(OI/24h成交) {r_f:.2f}x·{c_tag}")
+            if ms_sig.get("oi_change_12h_pct") is not None and ms_sig.get("px_change_12h_pct") is not None:
+                ms_parts.append(
+                    f"12h 价{float(ms_sig['px_change_12h_pct']):+.1f}%/OI{float(ms_sig['oi_change_12h_pct']):+.1f}%"
+                )
+        elif oi_vol_ratio_live is not None:
+            c_tag = "🔥高控盘" if oi_vol_ratio_live >= 2.0 else ("偏高" if oi_vol_ratio_live >= 1.2 else "正常")
+            ms_parts.append(f"控盘度(OI/24h成交) {oi_vol_ratio_live:.2f}x·{c_tag}")
+        if ms_parts:
+            ms_line = "▸ 结构/控盘：" + "｜".join(ms_parts)
 
+        # Optional cross-exchange external spot reference line
+        cx_sig = snap.extra_signals.get("cross_exchange_spot")
+        cx_line: str | None = None
+        if isinstance(cx_sig, dict) and cx_sig.get("status") not in (None, "unavailable"):
+            lead_v = str(cx_sig.get("lead_venue") or "外所")
+            lead_p = cx_sig.get("lead_price")
+            eff_p = float(cx_sig.get("effective_premium_pct") or 0.0)
+            ext_v = float(cx_sig.get("external_spot_vol_24h_usd") or 0.0)
+            bn_tag = "有币安现货" if cx_sig.get("has_binance_spot") else "无币安现货"
+            flag = "🚨严重折价" if eff_p >= 8.0 else ("⚠️折价预警" if eff_p >= 4.0 else "基差正常")
+            cx_line = (
+                f"▸ 外所现货({bn_tag})：{lead_v} ${float(lead_p):.6g}"
+                f"｜合约溢价 {eff_p:+.1f}%（{flag}）｜外所24h量 {self._fmt_usd(ext_v)}"
+            )
+
+        header = title or f"【📊 {symbol} 实时状态】"
         lines = [
             header,
             f"最新价：{snap.price:.6g}{chg24}｜抓取：{fetch_str}",
         ]
-        if tier in {"P0", "P1"} and isinstance(risk, dict) and risk.get("score") is not None:
-            lines.append(f"▸ 风险等级：{tier}（综合风险分 {risk.get('score')}）")
+        if (tier_u in {"P0", "P1"} or int(risk.get("score") or 0) > 0) and risk.get("score") is not None:
+            lines.append(f"▸ 风险等级：{tier_u}（综合风险分 {risk.get('score')}）")
             risk_summary = str(risk.get("summary_zh") or "").strip()
             if risk_summary:
                 lines.append(f"▸ 风险证据：{risk_summary}")
+        if summary_line:
+            lines.append(summary_line)
+        if trigger_line:
+            lines.append(trigger_line)
         lines.extend(
             [
-                f"一句话：{reason}",
-                f"触发：{change_str}",
                 long_line,
                 short_line,
                 people_line,
@@ -421,10 +529,371 @@ class Layer3AlertManager:
                 ref_line,
             ]
         )
+        if ms_line:
+            lines.append(ms_line)
+        if cx_line:
+            lines.append(cx_line)
         if onchain_line:
             lines.append(onchain_line)
         lines.append(footnote)
         return "\n".join(lines)
+
+    def format_alert_message(self, event: TriggerEvent, judgment: Layer2Judgment) -> str:
+        """Build a structured, easy-to-scan Chinese alert covering whale sample,
+        liquidations, funding, OI reference, plain-language summary, and data notes."""
+        sentiment_map = {
+            "bullish": "偏涨",
+            "bearish": "偏跌",
+            "neutral": "震荡",
+            "unknown": "关注",
+        }
+        direction = sentiment_map.get(judgment.sentiment, "关注")
+        changes: list[str] = []
+        for hit in event.anomalies:
+            text = self._plain_chinese_anomaly(hit)
+            if text not in changes:
+                changes.append(text)
+        change_str = "，".join(changes) if changes else "出现异动"
+        reason = judgment.reason.strip()
+        if len(reason) > 60:
+            reason = reason[:57].rstrip() + "..."
+
+        tier = (event.priority or "P2").upper()
+        hit_rules = {h.rule_name for h in event.anomalies}
+        if tier == "P0":
+            header = f"【🚨 {event.symbol} 高危·疑似派发砸盘】"
+        elif "launch_ignition" in hit_rules:
+            header = f"【🚀 {event.symbol} 主升确认·高置信起飞买点】"
+        elif "launch_pre_liftoff" in hit_rules:
+            header = f"【⚡ {event.symbol} 即将起飞·首枪埋伏买点】"
+        elif tier == "P1":
+            header = f"【⚠️ {event.symbol} 拐点警惕·{direction}】"
+        elif "short_cost_breakout" in hit_rules:
+            header = f"【🚀 {event.symbol} 启动点火·打穿空头成本线】"
+        elif "milestone_cycle_multiple" in hit_rules or "milestone_90d_high" in hit_rules:
+            header = f"【🎯 {event.symbol} 触达阶段目标区】"
+        elif "shakeout_recovery" in hit_rules:
+            header = f"【⚡ {event.symbol} 疑似插针洗盘·V反收回】"
+        elif "stealth_oi_compression" in hit_rules:
+            header = f"【🔋 {event.symbol} 静默蓄力·大变盘前夕】"
+        else:
+            header = f"【{event.symbol} 异动·{direction}】"
+
+        return self.format_snapshot_report(
+            event.symbol,
+            event.snapshot,
+            delta=event.extra_context.get("metrics_delta") or {},
+            risk=event.extra_context.get("risk_assessment") or {},
+            tier=tier,
+            title=header,
+            summary_line=f"一句话：{reason}",
+            trigger_line=f"触发：{change_str}",
+        )
+
+    def build_plain_watch_points(
+        self,
+        snap: MarketSnapshot,
+        *,
+        risk: dict | None = None,
+        anomalies: list | None = None,
+    ) -> list[str]:
+        """Generate 2-3 concise, jargon-free Chinese watch points from live numbers."""
+        points: list[str] = []
+        risk = risk or {}
+        anomalies = anomalies or []
+
+        if int(risk.get("score") or 0) >= 3 and risk.get("summary_zh"):
+            points.append(f"风险警示：{risk['summary_zh']}（注意高位回调/减仓风控）。")
+
+        if snap.whale_short_avg_price and snap.whale_short_avg_price > 0:
+            s_pnl = (1.0 - snap.price / snap.whale_short_avg_price) * 100.0
+            if -5.0 <= s_pnl <= 3.0:
+                points.append(
+                    f"空头成本线：${snap.whale_short_avg_price:.6g} 附近"
+                    f"（{snap.whale_short_count or '?'}名大空头已贴近/跌入水下，站稳上方易加速逼空）。"
+                )
+
+        if snap.whale_long_avg_price and snap.whale_long_avg_price > 0:
+            l_pnl = (snap.price / snap.whale_long_avg_price - 1.0) * 100.0
+            if l_pnl <= -10.0:
+                points.append(
+                    f"上方套牢压制：${snap.whale_long_avg_price:.6g} 附近"
+                    f"（多头大户当前浮亏 {l_pnl:.1f}%，拉到附近留意解套抛压）。"
+                )
+            elif 0.0 <= l_pnl <= 8.0 and (snap.whale_long_oi_share_pct or 0) >= 15.0:
+                points.append(
+                    f"多头成本防守：${snap.whale_long_avg_price:.6g}"
+                    f"（大户持仓占全市场 {snap.whale_long_oi_share_pct:.1f}%，跌穿需立刻警惕）。"
+                )
+
+        cx = snap.extra_signals.get("cross_exchange_spot")
+        cx_prem = (
+            float(cx.get("effective_premium_pct") or 0.0)
+            if isinstance(cx, dict) and cx.get("status") not in (None, "unavailable")
+            else 0.0
+        )
+        if cx_prem >= 3.5:
+            lead_v = str(cx.get("lead_venue") or "外所现货")
+            lead_p = cx.get("lead_price")
+            points.append(
+                f"跨所现货背离：{lead_v} 现价 ${float(lead_p):.6g}（比币安合约低 {cx_prem:.1f}%），"
+                "警惕外所现货先行砸盘后币安合约加速补跌。"
+            )
+
+        if snap.funding_rate is not None:
+            fr_pct = snap.funding_rate * 100.0
+            if fr_pct <= -0.03 and cx_prem < 4.0:
+                points.append(f"极端负费率（{fr_pct:+.3f}%）：空头正在支付高额费用，具备逼空燃料。")
+            elif fr_pct <= -0.03 and cx_prem >= 4.0:
+                points.append(
+                    f"负费率陷阱警示（{fr_pct:+.3f}%）：外所现货已明显低于合约，此负费率并非安全逼空信号，切勿盲目抄底。"
+                )
+            elif fr_pct >= 0.05:
+                points.append(f"多头费率偏热（{fr_pct:+.3f}%）：追高成本高，警惕冲高洗多。")
+
+        if snap.low_30d and snap.low_30d > 0:
+            mult = snap.price / snap.low_30d
+            if mult >= 2.5:
+                points.append(f"周期位置偏高：已较 30 日低点上涨 {mult:.2f}x，切忌盲目重仓追高。")
+
+        if not points:
+            points.append("结合下方高亮卡片重点核对聪明钱 1h/24h 净流与关键成本线得失。")
+        return points[:3]
+
+    @staticmethod
+    def format_trigger_basis_list(
+        anomalies: list,
+        snap: MarketSnapshot,
+    ) -> list[str]:
+        """Return explicit, value-backed Chinese trigger explanations (metric + live value vs threshold)."""
+        lines: list[str] = []
+        for hit in anomalies:
+            rule = hit.rule_name
+            val = hit.current_value
+            thr = hit.threshold
+            meta = hit.metadata or {}
+
+            if rule == "funding_extreme_high":
+                fr_pct = float(meta.get("funding_rate_pct") or val or 0.0)
+                ann = float(meta.get("funding_annualized_pct") or (fr_pct * 3 * 365))
+                item = f"资金费率 {fr_pct:+.4f}%（≥ 阈值 +{thr:.3f}%，年化 {ann:+.1f}%）"
+            elif rule == "funding_squeeze_fuel":
+                fr_pct = float(meta.get("funding_rate_pct") or val or 0.0)
+                ann = float(meta.get("funding_annualized_pct") or (fr_pct * 3 * 365))
+                item = f"负资金费率 {fr_pct:+.4f}%（≤ 阈值 {thr:+.3f}%，年化 {ann:+.1f}%）"
+            elif rule == "price_change":
+                word = "急涨" if val >= 0 else "急跌"
+                item = f"1m价格{word} {val:+.2f}%（阈值 ±{thr:.1f}%，现价 ${snap.price:.6g}）"
+            elif rule == "volume_spike":
+                ivol = snap.interval_volume
+                ivol_s = Layer3AlertManager._fmt_usd(ivol) if ivol is not None else "n/a"
+                item = f"1m合约成交 {ivol_s}（为均量 {val:.2f}倍 ≥ 阈值 {thr:.1f}倍）"
+            elif rule == "open_interest_spike":
+                item = f"合约持仓(OI)变动 {val:+.2f}%（阈值 ±{thr:.1f}%）"
+            elif rule == "long_short_ratio":
+                cond = str(meta.get("condition") or "")
+                if cond == "crossed_extreme_high":
+                    item = f"散户多空比 {val:.2f}（≥ 极高阈值 {thr:.2f}）"
+                elif cond == "crossed_extreme_low":
+                    item = f"散户多空比 {val:.2f}（≤ 极低阈值 {thr:.2f}）"
+                else:
+                    item = f"散户多空比骤变 {val:+.1f}%（阈值 ±{thr:.1f}%）"
+            elif rule == "smart_money_proxy":
+                proxy = str(meta.get("proxy") or "")
+                if proxy == "taker_imbalance":
+                    side = "大额买盘" if meta.get("side") == "buy" else "大额卖盘"
+                    ivol_s = Layer3AlertManager._fmt_usd(snap.interval_volume) if snap.interval_volume else "n/a"
+                    item = f"主动买卖比(Taker) {val:.2f}（{side}，1m成交 {ivol_s}）"
+                else:
+                    item = f"大户vs散户多空背离变动 {val:+.1f}pp（阈值 ±{thr:.1f}pp）"
+            elif rule == "short_cost_breakout":
+                s_avg = float(meta.get("whale_short_avg_price") or 0.0)
+                cnt = int(meta.get("whale_short_count") or 0)
+                item = f"现价 ${snap.price:.6g} 向上打穿巨鲸空头均价 ${s_avg:.6g}（{cnt}空头转水下）"
+            elif rule == "shakeout_recovery":
+                drop = abs(float(meta.get("drop_from_open_pct") or 0.0))
+                rec = round(float(meta.get("recovery_ratio") or 0.0) * 100.0)
+                item = f"15m K线急砸 -{drop:.1f}% 后V反收回 {rec}%"
+            elif rule == "solid_breakdown":
+                body = float(meta.get("body_pct") or 0.0)
+                item = f"15m K线实心破位 {body:+.1f}%（无有效下影收回）"
+            elif rule == "stealth_oi_compression":
+                px12 = float(meta.get("px_change_12h_pct") or 0.0)
+                oi12 = float(meta.get("oi_change_12h_pct") or 0.0)
+                item = f"12h价格横盘 {px12:+.1f}% 但OI静默增 +{oi12:.1f}%（≥ +{thr:.0f}%）"
+            elif rule == "concentration_ignition":
+                pk = float(meta.get("peak_oi_to_24h_vol_ratio") or 0.0)
+                cur = float(meta.get("oi_to_24h_vol_ratio") or 0.0)
+                item = f"控盘度(OI/24h成交)由 {pk:.2f}x 放量降至 {cur:.2f}x（高控盘点火）"
+            elif rule in {"onchain_cex_inflow", "onchain_cex_outflow", "onchain_split", "onchain_redistribute", "onchain_large_transfer"}:
+                usd = float(meta.get("usd") or val or 0.0)
+                pct = float(meta.get("supply_pct") or 0.0)
+                lbl = Layer3AlertManager._plain_chinese_anomaly(hit)
+                item = f"{lbl}（金额约{Layer3AlertManager._fmt_usd(usd)} / 占比{pct:.2f}%）"
+            elif rule in {"cross_exchange_spot_dump", "cross_exchange_spot_divergence"}:
+                venue = str(meta.get("lead_venue") or "外所现货")
+                prem = float(meta.get("effective_premium_pct") or val or 0.0)
+                item = f"{venue}现货较币安合约折价 {prem:.1f}%（≥ 阈值 {thr:.1f}%）"
+            elif rule in {"risk_critical", "risk_pivot_warning"}:
+                tier_lbl = "P0逃顶高危" if rule == "risk_critical" else "P1拐点风险"
+                sc = int(meta.get("score") or val or 0)
+                summ = str(meta.get("summary_zh") or "")
+                item = f"{tier_lbl} {sc}分（≥ {int(thr)}分：{summ}）"
+            elif rule in {"launch_ignition", "launch_pre_liftoff"}:
+                conf = int(meta.get("confidence_pct") or val or 0)
+                summ = str(meta.get("summary_zh") or "")
+                item = f"起飞置信度 {conf}%（≥ {int(thr)}%：{summ}）"
+            elif rule in {"milestone_cycle_multiple", "milestone_90d_high"}:
+                item = Layer3AlertManager._plain_chinese_anomaly(hit)
+            else:
+                item = f"{Layer3AlertManager._plain_chinese_anomaly(hit)}（当前值 {val:.4g} / 阈值 {thr:.4g}）"
+
+            if item not in lines:
+                lines.append(item)
+        return lines
+
+    def format_plain_caption(
+        self,
+        event: TriggerEvent,
+        judgment: Layer2Judgment,
+    ) -> tuple[str, list[str]]:
+        """Build Part 1 (plain-Chinese verdict + watch points) and trigger pills for Part 2 card."""
+        sentiment_map = {"bullish": "偏多", "bearish": "偏空", "neutral": "震荡", "unknown": "关注"}
+        direction = sentiment_map.get(judgment.sentiment, "关注")
+        tier = (event.priority or "P2").upper()
+        hit_rules = {h.rule_name for h in event.anomalies}
+        if tier == "P0":
+            header = f"【🚨 {event.symbol} 高危·疑似派发砸盘】"
+        elif "launch_ignition" in hit_rules:
+            header = f"【🚀 {event.symbol} 主升确认·高置信起飞买点】"
+        elif "launch_pre_liftoff" in hit_rules:
+            header = f"【⚡ {event.symbol} 即将起飞·首枪埋伏买点】"
+        elif tier == "P1":
+            header = f"【⚠️ {event.symbol} 拐点警惕·{direction}】"
+        elif "short_cost_breakout" in hit_rules:
+            header = f"【🚀 {event.symbol} 启动点火·打穿空头成本线】"
+        elif "milestone_cycle_multiple" in hit_rules or "milestone_90d_high" in hit_rules:
+            header = f"【🎯 {event.symbol} 触达阶段目标区】"
+        elif "shakeout_recovery" in hit_rules:
+            header = f"【⚡ {event.symbol} 疑似插针洗盘·V反收回】"
+        elif "stealth_oi_compression" in hit_rules:
+            header = f"【🔋 {event.symbol} 静默蓄力·大变盘前夕】"
+        else:
+            header = f"【📈 {event.symbol} 异动·{direction}】" if judgment.sentiment == "bullish" else f"【📉 {event.symbol} 异动·{direction}】"
+
+        tags: list[str] = []
+        for hit in event.anomalies:
+            t = self._plain_chinese_anomaly(hit)
+            if t not in tags:
+                tags.append(t)
+
+        risk = event.extra_context.get("risk_assessment") or {}
+        watch_points = self.build_plain_watch_points(
+            event.snapshot,
+            risk=risk,
+            anomalies=event.anomalies,
+        )
+        wp_block = "\n".join(f"{idx}. {pt}" for idx, pt in enumerate(watch_points[:2], 1))
+        cs = event.snapshot.extra_signals.get("cycle_stage")
+        stage_block = ""
+        if isinstance(cs, dict) and cs.get("stage_label_zh"):
+            stage_block = (
+                f"\n📍 当前阶段：{cs['stage_label_zh']}\n"
+                f"🧭 大资金动向：{cs.get('capital_action_zh', '')}\n"
+                f"🔮 接下来大概率：{cs.get('next_playbook_zh', '')}\n"
+            )
+        launch = event.extra_context.get("launch_assessment") or event.snapshot.extra_signals.get("launch_assessment") or {}
+        launch_block = self.format_launch_entry_block(launch)
+        trigger_basis = self.format_trigger_basis_list(event.anomalies, event.snapshot)
+        trigger_line = (
+            f"⚡ 触发数值：{'；'.join(trigger_basis[:3])}\n"
+            if trigger_basis
+            else ""
+        )
+        caption = (
+            f"{header}\n"
+            f"{trigger_line}"
+            f"🧠 结论：{judgment.reason.strip()}"
+            f"{stage_block}"
+            f"{launch_block}\n"
+            f"👀 重点关注：\n{wp_block}"
+        )
+        return caption, tags
+
+    @staticmethod
+    def format_launch_entry_block(
+        launch: dict[str, object] | None,
+        *,
+        show_base_watch: bool = False,
+    ) -> str:
+        """Format plain-Chinese liftoff confidence + 1x-spot buy zone & stop-loss block."""
+        if not isinstance(launch, dict):
+            return ""
+        if launch.get("fake_breakout_trap"):
+            return f"\n⚠️ 诱多/拥挤拦截：{launch.get('trap_reason_zh', '疑似诱多拉升，勿追高')}\n"
+        stage = str(launch.get("stage") or "NONE")
+        if stage == "NONE":
+            return ""
+        if stage == "BASE_WATCH" and not show_base_watch:
+            return ""
+        conf = launch.get("confidence_pct", launch.get("score", 0))
+        if stage == "BASE_WATCH":
+            return f"\n🧲 蓄筹底座（置信度 {conf}%｜静默跟踪不报警）：{launch.get('summary_zh', '')}\n"
+        ep = launch.get("entry_plan")
+        if not isinstance(ep, dict):
+            return ""
+        z_lo = ep.get("buy_zone_low")
+        z_hi = ep.get("buy_zone_high")
+        deep = ep.get("deep_retest_price")
+        inv = ep.get("invalidation_price")
+        sl_pct = ep.get("stop_loss_pct")
+        zone_str = (
+            f"${float(z_lo):.6g} ~ ${float(z_hi):.6g}"
+            if (z_lo and z_hi)
+            else "等待回踩确认"
+        )
+        deep_str = f"｜深洗补仓 ${float(deep):.6g}" if deep else ""
+        sl_tag = f"（预计止损 {float(sl_pct):+.1f}%）" if sl_pct is not None else ""
+        inv_str = f"${float(inv):.6g}{sl_tag}" if inv else "跌破结构低点"
+        return (
+            f"\n🎯 起飞与现货买点 [{launch.get('stage_label_zh', '')}]：\n"
+            f"• 无杠杆买点区间：{zone_str}{deep_str}\n"
+            f"• 分批策略：{ep.get('position_sizing_zh', '')}\n"
+            f"• 结构失效线：{inv_str}（{ep.get('abort_conditions_zh', '')}）\n"
+        )
+
+    def render_event_card(
+        self,
+        event: TriggerEvent,
+        judgment: Layer2Judgment,
+        trigger_tags: list[str],
+    ) -> Path | None:
+        """Render the 2x Retina PNG dashboard card for a live alert (best-effort)."""
+        try:
+            html_str, est_h = build_alert_card_html(
+                event.symbol,
+                event.snapshot,
+                anomalies=event.anomalies,
+                delta=event.extra_context.get("metrics_delta") or {},
+                risk=event.extra_context.get("risk_assessment") or {},
+                tier=event.priority,
+                verdict_text=judgment.reason.strip(),
+                trigger_tags=trigger_tags,
+                sentiment=judgment.sentiment,
+            )
+            safe_sym = "".join(ch if ch.isalnum() else "_" for ch in event.symbol)
+            cards_dir = Path("data/cards")
+            out_path = cards_dir / f"{safe_sym}_{event.event_id}.png"
+            rendered = render_html_to_png(html_str, out_path, width=860, height=est_h)
+            prune_old_cards(
+                cards_dir,
+                keep_latest=self.config.cards_keep_latest,
+                max_age_hours=self.config.cards_max_age_hours,
+            )
+            return rendered
+        except Exception as exc:
+            logger.warning("Alert card PNG rendering failed for %s: %s", event.symbol, exc)
+            return None
 
     def _log_decision(
         self,
@@ -630,14 +1099,25 @@ class Layer3AlertManager:
             self._log_decision(event, judgment, decision)
             return decision
 
+        caption, trig_tags = self.format_plain_caption(event, judgment)
+        card_png = (
+            self.render_event_card(event, judgment, trig_tags)
+            if self.telegram_channel is not None
+            else None
+        )
+        send_meta: dict[str, object] = {
+            "event_id": event.event_id,
+            "sentiment": judgment.sentiment,
+            "priority": tier,
+            "card_caption": caption,
+        }
+        if card_png is not None:
+            send_meta["card_image_path"] = str(card_png)
+
         result = self.channel.send(
             event.symbol,
             message,
-            metadata={
-                "event_id": event.event_id,
-                "sentiment": judgment.sentiment,
-                "priority": tier,
-            },
+            metadata=send_meta,
         )
         if result.delivered:
             self.cooldown.record_alert(cd_key)

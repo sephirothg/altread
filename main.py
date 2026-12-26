@@ -15,6 +15,8 @@ from layer1 import (
     LiquidationStream,
     MockMarketDataClient,
 )
+from utils.cross_exchange_hooks import build_cross_exchange_hook_bundle
+from utils.microstructure_hooks import build_microstructure_hook_bundle
 from utils.onchain_hooks import build_onchain_hook_bundle
 from layer2 import (
     DryRunOllamaClient,
@@ -23,7 +25,7 @@ from layer2 import (
     OllamaClient,
     build_placeholder_sources,
 )
-from layer3 import Layer3AlertManager
+from layer3 import Layer3AlertManager, TelegramOnDemandBot
 from utils.logging_config import setup_logging
 from utils.extension_hooks import CoinMetadataContextHook
 from utils.pipeline import MonitorPipeline
@@ -38,15 +40,23 @@ def build_runtime(
     simulate_spike: str | None = None,
     layer1_hooks: Layer1HookRegistry | None = None,
     layer2_hooks: Layer2HookRegistry | None = None,
+    async_dispatch: bool = False,
 ) -> tuple[Layer1Poller, MonitorPipeline]:
     """Construct Layer 1, Layer 2, Layer 3, and connect them via MonitorPipeline."""
     l1_hooks = layer1_hooks or Layer1HookRegistry()
     l2_hooks = layer2_hooks or Layer2HookRegistry()
     # Passive hook: surfaces per-coin custom_metadata to Layer 2 only if configured.
     l2_hooks.register_context_source(CoinMetadataContextHook())
-    # Pure-Python on-chain whale/exchange flow extension (0 cloud token, live mode only).
-    if not use_mock and config.onchain.enabled:
-        build_onchain_hook_bundle(config.onchain).register_into(l1_hooks, l2_hooks)
+    # Pure-Python on-chain, cross-exchange spot & microstructure signal extensions (0 cloud token, live mode only).
+    if not use_mock:
+        if config.onchain.enabled:
+            build_onchain_hook_bundle(config.onchain).register_into(l1_hooks, l2_hooks)
+        if config.cross_exchange.enabled:
+            build_cross_exchange_hook_bundle(config.cross_exchange).register_into(l1_hooks, l2_hooks)
+        build_microstructure_hook_bundle(
+            binance_base_url=config.binance.base_url,
+            timeout_seconds=config.binance.timeout_seconds,
+        ).register_into(l1_hooks, l2_hooks)
 
     liq_stream: LiquidationStream | None = None
     if not use_mock:
@@ -70,7 +80,11 @@ def build_runtime(
         config.layer3,
         dry_run=config.dry_run,
     )
-    pipeline = MonitorPipeline(layer2_handler=layer2, layer3_manager=layer3)
+    pipeline = MonitorPipeline(
+        layer2_handler=layer2,
+        layer3_manager=layer3,
+        async_dispatch=async_dispatch,
+    )
 
     poller = Layer1Poller(
         config=config.layer1,
@@ -85,7 +99,7 @@ def build_runtime(
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="3-Layer Altcoin Perpetual Futures Monitor (Binance -> Ollama -> iMessage)"
+        description="3-Layer Altcoin Perpetual Futures Monitor (Binance -> Ollama -> Telegram)"
     )
     parser.add_argument("--env", default=".env", help="Path to .env file (default: .env)")
     parser.add_argument("--watchlist", default=None, help="Override path to coins.json")
@@ -163,14 +177,37 @@ def main(argv: list[str] | None = None) -> int:
         config.watchlist_path,
     )
 
-    poller, _ = build_runtime(
+    use_async = (not args.mock) and (not args.once) and (args.cycles is None)
+    poller, pipeline = build_runtime(
         config,
         use_mock=args.mock,
         simulate_spike=args.simulate_spike,
+        async_dispatch=use_async,
     )
 
+    tg_bot: TelegramOnDemandBot | None = None
+    if (
+        not args.mock
+        and not args.once
+        and config.layer3.telegram_enabled
+        and config.layer3.telegram_polling_enabled
+        and pipeline.layer3_manager.telegram_channel is not None
+    ):
+        tg_bot = TelegramOnDemandBot(
+            config=config.layer3,
+            channel=pipeline.layer3_manager.telegram_channel,
+            poller=poller,
+            alert_manager=pipeline.layer3_manager,
+        )
+        tg_bot.start()
+
     max_cycles = 1 if args.once else args.cycles
-    poller.run_forever(max_cycles=max_cycles)
+    try:
+        poller.run_forever(max_cycles=max_cycles)
+    finally:
+        if tg_bot is not None:
+            tg_bot.stop()
+        pipeline.close(wait=True)
     return 0
 
 

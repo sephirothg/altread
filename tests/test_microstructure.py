@@ -1,0 +1,287 @@
+"""Unit tests for #2 Shakeout vs Breakdown, #1 Stealth OI Compression, and #3 Concentration/Funding."""
+
+from __future__ import annotations
+
+import unittest
+from datetime import datetime, timezone
+
+from config.settings import Layer1Thresholds, Layer3Config
+from config.watchlist import CoinConfig
+from layer1.microstructure import (
+    Bar15mMetrics,
+    ConcentrationFundingRule,
+    MicrostructureDataClient,
+    MicrostructureSignalProvider,
+    Regime4hMetrics,
+    ShakeoutVsBreakdownRule,
+    ShortCostBreakoutRule,
+    Stealth12hMetrics,
+    StealthOICompressionRule,
+)
+from layer1.risk_scorer import RiskScorer
+from layer3.alert_manager import Layer3AlertManager
+from utils.models import Layer2Judgment, MarketSnapshot, TriggerEvent
+
+
+class _FakeClock:
+    def __init__(self, start: float = 1000.0) -> None:
+        self.t = start
+
+    def __call__(self) -> float:
+        return self.t
+
+    def advance(self, seconds: float) -> None:
+        self.t += seconds
+
+
+class _StubMicrostructureClient(MicrostructureDataClient):
+    def __init__(
+        self,
+        *,
+        regime: Regime4hMetrics | None = None,
+        bar15m: Bar15mMetrics | None = None,
+        stealth: Stealth12hMetrics | None = None,
+    ) -> None:
+        self.regime = regime
+        self.bar15m = bar15m
+        self.stealth = stealth
+
+    def fetch_4h_regime(self, binance_symbol: str) -> Regime4hMetrics | None:
+        return self.regime
+
+    def fetch_latest_15m_bar(self, binance_symbol: str) -> Bar15mMetrics | None:
+        return self.bar15m
+
+    def fetch_12h_stealth_metrics(self, binance_symbol: str) -> Stealth12hMetrics | None:
+        return self.stealth
+
+
+def _snap(
+    symbol: str = "CATI",
+    *,
+    price: float = 0.055,
+    oi_usd: float = 10_000_000.0,
+    vol_24h: float = 4_000_000.0,
+    interval_vol: float = 80_000.0,
+    funding_rate: float = 0.0001,
+    taker: float = 1.15,
+    sm_net_1h: float = 20_000.0,
+    sm_net_24h: float = 200_000.0,
+    low_30d: float = 0.025,
+) -> MarketSnapshot:
+    return MarketSnapshot(
+        symbol=symbol,
+        binance_symbol=f"{symbol}USDT",
+        timestamp=datetime(2026, 12, 26, 6, 0, tzinfo=timezone.utc),
+        price=price,
+        volume_24h=vol_24h / price,
+        quote_volume_24h=vol_24h,
+        open_interest=oi_usd / price,
+        open_interest_value=oi_usd,
+        interval_volume=interval_vol,
+        funding_rate=funding_rate,
+        taker_buy_sell_ratio=taker,
+        smart_money_net_1h_usd=sm_net_1h,
+        smart_money_net_24h_usd=sm_net_24h,
+        low_30d=low_30d,
+    )
+
+
+class TestMicrostructureSignals(unittest.TestCase):
+    def test_priority2_shakeout_requires_bullish_regime_and_blocks_downtrend(self) -> None:
+        coin = CoinConfig(symbol="CATI", binance_symbol="CATIUSDT")
+        wick_bar = Bar15mMetrics(
+            open_time_ms=1798250000000,
+            open_price=0.055,
+            high_price=0.0555,
+            low_price=0.0525,
+            close_price=0.0548,
+            quote_volume=500_000.0,
+            drop_from_open_pct=-4.545,
+            body_pct=-0.364,
+            lower_wick_pct=4.197,
+            recovery_ratio=0.92,
+        )
+
+        # 1) Bearish downtrend (STAR/AKE style) -> MUST NOT fire bullish shakeout!
+        bear_client = _StubMicrostructureClient(
+            regime=Regime4hMetrics(regime="bearish", close_price=0.0548, ema20=0.06, ema50=0.065),
+            bar15m=wick_bar,
+        )
+        provider_bear = MicrostructureSignalProvider(bear_client)
+        snap_bear = _snap("STAR")
+        snap_bear.extra_signals["microstructure"] = provider_bear.collect(coin, snap_bear, ())
+        rule = ShakeoutVsBreakdownRule()
+        self.assertIsNone(rule.evaluate(snap_bear, (), Layer1Thresholds(), CoinConfig(symbol="STAR", binance_symbol="STARUSDT")))
+
+        # 2) Bullish 4H regime -> fires shakeout_recovery ONCE per 15m bar
+        bull_client = _StubMicrostructureClient(
+            regime=Regime4hMetrics(regime="bullish", close_price=0.0548, ema20=0.05, ema50=0.045),
+            bar15m=wick_bar,
+        )
+        provider_bull = MicrostructureSignalProvider(bull_client)
+        snap_bull = _snap("CATI")
+        snap_bull.extra_signals["microstructure"] = provider_bull.collect(coin, snap_bull, ())
+        hit = rule.evaluate(snap_bull, (), Layer1Thresholds(), coin)
+        self.assertIsNotNone(hit)
+        assert hit is not None
+        self.assertEqual(hit.rule_name, "shakeout_recovery")
+        # Same closed 15m bar must not fire a second time
+        self.assertIsNone(rule.evaluate(snap_bull, (), Layer1Thresholds(), coin))
+
+        # Verify distinct Telegram/alert header for shakeout recovery
+        mgr = Layer3AlertManager(Layer3Config(quiet_hours_enabled=False), dry_run=True)
+        ev = TriggerEvent(symbol="CATI", binance_symbol="CATIUSDT", snapshot=snap_bull, anomalies=[hit])
+        msg = mgr.format_alert_message(
+            ev,
+            Layer2Judgment(event_id=ev.event_id, symbol="CATI", passed=True, reason="深针洗盘后快速收回", sentiment="bullish", confidence=0.8),
+        )
+        self.assertIn("【⚡ CATI 疑似插针洗盘·V反收回】", msg)
+        self.assertIn("▸ 结构/控盘：4H多头｜控盘度(OI/24h成交) 2.50x·🔥高控盘", msg)
+
+    def test_priority2_solid_breakdown_fires_and_boosts_risk_scorer(self) -> None:
+        coin = CoinConfig(symbol="AKE", binance_symbol="AKEUSDT")
+        dump_bar = Bar15mMetrics(
+            open_time_ms=1798250900000,
+            open_price=0.055,
+            high_price=0.0552,
+            low_price=0.0525,
+            close_price=0.0527,
+            quote_volume=600_000.0,
+            drop_from_open_pct=-4.545,
+            body_pct=-4.182,
+            lower_wick_pct=0.38,
+            recovery_ratio=0.08,
+        )
+        client = _StubMicrostructureClient(
+            regime=Regime4hMetrics(regime="bearish", close_price=0.0527, ema20=0.06, ema50=0.065),
+            bar15m=dump_bar,
+        )
+        provider = MicrostructureSignalProvider(client)
+        snap = _snap("AKE", funding_rate=0.0012, taker=0.50)
+        snap.extra_signals["microstructure"] = provider.collect(coin, snap, ())
+
+        rule = ShakeoutVsBreakdownRule()
+        hit = rule.evaluate(snap, (), Layer1Thresholds(), coin)
+        self.assertIsNotNone(hit)
+        assert hit is not None
+        self.assertEqual(hit.rule_name, "solid_breakdown")
+
+        # RiskScorer picks up both extreme positive funding (+2) and solid_15m_breakdown (+1) -> P1 (score >= 3)
+        risk = RiskScorer().evaluate(snap, (), Layer1Thresholds())
+        codes = {f.code for f in risk.factors}
+        self.assertIn("extreme_positive_funding", codes)
+        self.assertIn("solid_15m_breakdown", codes)
+        self.assertGreaterEqual(risk.score, 3)
+
+    def test_priority1_stealth_oi_compression_with_cooldown(self) -> None:
+        clock = _FakeClock()
+        coin = CoinConfig(symbol="IDOL", binance_symbol="IDOLUSDT")
+        client = _StubMicrostructureClient(
+            regime=Regime4hMetrics(regime="neutral", close_price=0.028, ema20=0.028, ema50=0.027),
+            stealth=Stealth12hMetrics(
+                px_change_12h_pct=1.4,
+                range_12h_pct=5.2,
+                oi_change_12h_pct=21.5,
+                oi_usd_now=18_000_000.0,
+            ),
+        )
+        provider = MicrostructureSignalProvider(client)
+        snap = _snap("IDOL", price=0.028, oi_usd=18_000_000.0, vol_24h=10_000_000.0)
+        snap.extra_signals["microstructure"] = provider.collect(coin, snap, ())
+
+        rule = StealthOICompressionRule(cooldown_seconds=6 * 3600.0, clock=clock)
+        hit = rule.evaluate(snap, (), Layer1Thresholds(), coin)
+        self.assertIsNotNone(hit)
+        assert hit is not None
+        self.assertEqual(hit.rule_name, "stealth_oi_compression")
+
+        # Inside 6h cooldown -> suppressed
+        clock.advance(3600.0)
+        self.assertIsNone(rule.evaluate(snap, (), Layer1Thresholds(), coin))
+
+        # After 6h cooldown -> eligible again
+        clock.advance(6 * 3600.0)
+        self.assertIsNotNone(rule.evaluate(snap, (), Layer1Thresholds(), coin))
+
+        # Verify distinct alert header
+        mgr = Layer3AlertManager(Layer3Config(quiet_hours_enabled=False), dry_run=True)
+        ev = TriggerEvent(symbol="IDOL", binance_symbol="IDOLUSDT", snapshot=snap, anomalies=[hit])
+        msg = mgr.format_alert_message(
+            ev,
+            Layer2Judgment(event_id=ev.event_id, symbol="IDOL", passed=True, reason="横盘蓄力OI大增", sentiment="neutral", confidence=0.8),
+        )
+        self.assertIn("【🔋 IDOL 静默蓄力·大变盘前夕】", msg)
+
+    def test_priority3_concentration_ignition_and_funding_extremes(self) -> None:
+        clock = _FakeClock()
+        coin = CoinConfig(symbol="FOLKS", binance_symbol="FOLKSUSDT")
+        client = _StubMicrostructureClient()
+        provider = MicrostructureSignalProvider(client)
+        rule = ConcentrationFundingRule(cooldown_seconds=4 * 3600.0, clock=clock)
+
+        # Extreme positive funding (+0.08%)
+        s_pos = _snap("FOLKS", oi_usd=7_000_000.0, vol_24h=1_000_000.0, funding_rate=0.0008)
+        s_pos.extra_signals["microstructure"] = provider.collect(coin, s_pos, ())
+        h_pos = rule.evaluate(s_pos, (), Layer1Thresholds(), coin)
+        self.assertIsNotNone(h_pos)
+        assert h_pos is not None
+        self.assertEqual(h_pos.rule_name, "funding_extreme_high")
+
+        # Concentration ignition: peak was 7.0x, now 24h vol surged so ratio drops to 2.0x (<= 65% of 7.0x)
+        s_ign = _snap("FOLKS", oi_usd=7_000_000.0, vol_24h=3_500_000.0, interval_vol=120_000.0, funding_rate=0.0002)
+        s_ign.extra_signals["microstructure"] = provider.collect(coin, s_ign, ())
+        h_ign = rule.evaluate(s_ign, (), Layer1Thresholds(), coin)
+        self.assertIsNotNone(h_ign)
+        assert h_ign is not None
+        self.assertEqual(h_ign.rule_name, "concentration_ignition")
+
+        # Extreme negative funding (-0.05%) with positive Smart Money net flow -> short squeeze fuel
+        coin_not = CoinConfig(symbol="NOT", binance_symbol="NOTUSDT")
+        s_neg = _snap("NOT", funding_rate=-0.0005, sm_net_24h=50_000.0)
+        s_neg.extra_signals["microstructure"] = provider.collect(coin_not, s_neg, ())
+        h_neg = rule.evaluate(s_neg, (), Layer1Thresholds(), coin_not)
+        self.assertIsNotNone(h_neg)
+        assert h_neg is not None
+        self.assertEqual(h_neg.rule_name, "funding_squeeze_fuel")
+
+    def test_short_cost_breakout_rule_and_launch_header(self) -> None:
+        clock = _FakeClock()
+        coin = CoinConfig(symbol="NOT", binance_symbol="NOTUSDT")
+        rule = ShortCostBreakoutRule(cooldown_seconds=4 * 3600.0, clock=clock)
+
+        prev = _snap("NOT", price=0.000295, funding_rate=-0.0005)
+        prev.whale_short_avg_price = 0.000297
+        prev.whale_short_count = 47
+        prev.whale_short_qty = 2_570_000_000.0
+
+        # Still below short avg cost -> no trigger
+        self.assertIsNone(rule.evaluate(prev, [prev], Layer1Thresholds(), coin))
+
+        # Fresh upward breakout above 0.000297 -> triggers short_cost_breakout!
+        curr = _snap("NOT", price=0.000302, funding_rate=-0.0005, sm_net_1h=30_000.0)
+        curr.whale_short_avg_price = 0.000297
+        curr.whale_short_count = 47
+        curr.whale_short_qty = 2_570_000_000.0
+
+        hit = rule.evaluate(curr, [prev], Layer1Thresholds(), coin)
+        self.assertIsNotNone(hit)
+        assert hit is not None
+        self.assertEqual(hit.rule_name, "short_cost_breakout")
+
+        # Inside 4h cooldown -> suppressed
+        self.assertIsNone(rule.evaluate(curr, [prev], Layer1Thresholds(), coin))
+
+        mgr = Layer3AlertManager(Layer3Config(quiet_hours_enabled=False), dry_run=True)
+        ev = TriggerEvent(symbol="NOT", binance_symbol="NOTUSDT", snapshot=curr, anomalies=[hit])
+        caption, tags = mgr.format_plain_caption(
+            ev,
+            Layer2Judgment(event_id=ev.event_id, symbol="NOT", passed=True, reason="放量打穿空头成本线，逼空启动。", sentiment="bullish", confidence=0.85),
+        )
+        self.assertIn("【🚀 NOT 启动点火·打穿空头成本线】", caption)
+        self.assertIn("👀 重点关注：", caption)
+        self.assertTrue(any("打穿空头巨鲸均价" in t for t in tags))
+
+
+if __name__ == "__main__":
+    unittest.main()

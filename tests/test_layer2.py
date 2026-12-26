@@ -133,6 +133,35 @@ class TestLayer2(unittest.TestCase):
         self.assertTrue(judgment.passed)
         self.assertEqual(judgment.sentiment, "bullish")
         self.assertAlmostEqual(judgment.confidence, 0.85)
+        # English reason must be replaced by Chinese fallback guard
+        self.assertRegex(judgment.reason, r"[\u4e00-\u9fff]")
+
+    def test_analyzer_rescues_high_confidence_bearish_warning_and_lean_sources(self) -> None:
+        from layer2.sources import build_live_sources
+
+        # Lean live sources: Binance announcements ON, English RSS & Reddit OFF by default
+        sources = build_live_sources(Layer2Config(live_sources_enabled=True))
+        names = [s.name for s in sources]
+        self.assertIn("binance_square", names)
+        self.assertNotIn("crypto_news", names)
+        self.assertNotIn("reddit_social", names)
+
+        # Bearish warning mistakenly marked passed=False by 9B LLM is rescued
+        analyzer = Layer2Analyzer(
+            Layer2Config(min_confidence=0.6, live_sources_enabled=False),
+            llm_client=_StaticLLM(
+                {
+                    "worth_alerting": False,
+                    "passed": False,
+                    "sentiment": "bearish",
+                    "confidence": 0.85,
+                    "reason": "正资费太高且聪明钱持续流出，小心多头被强平砸盘。",
+                }
+            ),
+        )
+        judgment = analyzer.handle_trigger(_sample_event())
+        self.assertTrue(judgment.passed)
+        self.assertEqual(judgment.sentiment, "bearish")
 
 
 if __name__ == "__main__":

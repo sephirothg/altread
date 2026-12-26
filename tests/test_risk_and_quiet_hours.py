@@ -12,7 +12,7 @@ from layer1.risk_scorer import RiskScorer
 from layer2.interface import TriggerHandler
 from layer3.alert_manager import Layer3AlertManager
 from layer3.cooldown import CooldownManager
-from layer3.imessage import AlertChannel, DeliveryResult
+from layer3.channels import AlertChannel, DeliveryResult
 from utils.models import AnomalyHit, Layer2Judgment, MarketSnapshot, TriggerEvent
 from utils.pipeline import MonitorPipeline
 
@@ -188,6 +188,38 @@ class TestRiskScorer(unittest.TestCase):
         self.assertEqual(r_crash.tier, "P0")
         self.assertGreaterEqual(r_crash.score, 5)
         self.assertGreaterEqual(len(r_crash.factors), 2)
+
+    def test_squeeze_markup_dampens_premature_p0_until_breakdown_or_spot_dump(self) -> None:
+        scorer = RiskScorer()
+        thresholds = Layer1Thresholds()
+        s_mid = _snap(
+            price=10.0,
+            low_30d=1.0,
+            global_ls=0.35,
+            onchain={"realized_1h_pct": 0.02, "realized_1h_usd": 10_000.0, "realized_24h_live_usd": 200_000.0},
+        )
+        s_mid.funding_rate = 0.0015
+        s_mid.extra_signals["cross_exchange_spot"] = {
+            "status": "normal",
+            "effective_premium_pct": 0.7,
+            "worst_major_premium_pct": 0.9,
+            "lead_venue": "Gate",
+        }
+        r_mid = scorer.evaluate(s_mid, [], thresholds)
+        self.assertEqual(r_mid.score, 6)
+        self.assertEqual(r_mid.tier, "P1")
+        self.assertTrue(r_mid.dampened_from_p0)
+
+        s_dump = _snap(price=17.0, low_30d=1.0, global_ls=0.35)
+        s_dump.extra_signals["cross_exchange_spot"] = {
+            "status": "critical",
+            "effective_premium_pct": 8.5,
+            "worst_major_premium_pct": 8.5,
+            "lead_venue": "Gate",
+        }
+        r_dump = scorer.evaluate(s_dump, [], thresholds)
+        self.assertEqual(r_dump.tier, "P0")
+        self.assertFalse(r_dump.dampened_from_p0)
 
     def test_detector_emits_p0_trigger_with_risk_assessment(self) -> None:
         detector = AnomalyDetector(Layer1Config())

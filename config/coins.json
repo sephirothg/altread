@@ -84,6 +84,92 @@
           "total_supply": 4800000000
         }
       }
+    },
+    {
+      "symbol": "STAR",
+      "binance_symbol": "STARUSDT",
+      "enabled": true,
+      "tags": ["watchlist"],
+      "threshold_overrides": {},
+      "custom_metadata": {
+        "onchain": {
+          "chain": "bsc",
+          "contract": "0x8fce7206E3043DD360F115AFa956EE31b90B787C",
+          "total_supply": 192666123
+        }
+      }
+    },
+    {
+      "symbol": "NOT",
+      "binance_symbol": "NOTUSDT",
+      "enabled": true,
+      "tags": ["watchlist"],
+      "threshold_overrides": {},
+      "custom_metadata": {
+        "aliases": ["Notcoin"],
+        "onchain": {
+          "chain": "ton",
+          "contract": "EQAvlWFDxGF2lXm67y4yzC17wYKD9A0guwPkMs1gOsM__NOT",
+          "total_supply": 102456957534
+        }
+      }
+    },
+    {
+      "symbol": "牛来",
+      "binance_symbol": "牛来USDT",
+      "enabled": true,
+      "tags": ["watchlist"],
+      "threshold_overrides": {},
+      "custom_metadata": {
+        "onchain": {
+          "chain": "bsc",
+          "contract": "0xBEEA1D618e533a387D941F58a7d4c9b7bD377777",
+          "total_supply": 1000000000
+        }
+      }
+    },
+    {
+      "symbol": "龙虾",
+      "binance_symbol": "龙虾USDT",
+      "enabled": true,
+      "tags": ["watchlist"],
+      "threshold_overrides": {},
+      "custom_metadata": {
+        "onchain": {
+          "chain": "bsc",
+          "contract": "0xeCCBb861c0dda7eFd964010085488B69317e4444",
+          "total_supply": 1000000000
+        }
+      }
+    },
+    {
+      "symbol": "我踏马来了",
+      "binance_symbol": "我踏马来了USDT",
+      "enabled": true,
+      "tags": ["watchlist"],
+      "threshold_overrides": {},
+      "custom_metadata": {
+        "onchain": {
+          "chain": "bsc",
+          "contract": "0xc51A9250795c0186a6FB4A7D20A90330651e4444",
+          "total_supply": 1000000000
+        }
+      }
+    },
+    {
+      "symbol": "HMSTR",
+      "binance_symbol": "HMSTRUSDT",
+      "enabled": true,
+      "tags": ["watchlist"],
+      "threshold_overrides": {},
+      "custom_metadata": {
+        "aliases": ["Hamster Kombat"],
+        "onchain": {
+          "chain": "ton",
+          "contract": "EQAJ8uWd7EBqsmpSWaRdf_I-8R8-XHwh3gsNKhy-UrdrPcUo",
+          "total_supply": 100000000000
+        }
+      }
     }
   ]
 }

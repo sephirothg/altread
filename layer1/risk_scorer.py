@@ -36,16 +36,23 @@ class RiskAssessment:
     score: int
     tier: str  # "P0" | "P1" | "P2"
     factors: list[RiskFactorHit] = field(default_factory=list)
+    dampened_from_p0: bool = False
+    note_zh: str = ""
 
     @property
     def summary_zh(self) -> str:
-        return "；".join(f"{f.label_zh}(+{f.points})" for f in self.factors)
+        base = "；".join(f"{f.label_zh}(+{f.points})" for f in self.factors)
+        if self.note_zh:
+            return f"{base}（{self.note_zh}）" if base else self.note_zh
+        return base
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "score": self.score,
             "tier": self.tier,
             "factors": [f.to_dict() for f in self.factors],
+            "dampened_from_p0": self.dampened_from_p0,
+            "note_zh": self.note_zh,
             "summary_zh": self.summary_zh,
         }
 
@@ -80,20 +87,39 @@ class RiskScorer:
             else None
         )
 
-        # Factor 1: On-chain exchange deposit or elevated fan-out split (+2 to +3 pts)
+        # Factor 1: On-chain realized cash-out (CEX/DEX LP) or elevated fan-out split (+2 to +3 pts)
         onchain = snapshot.extra_signals.get("onchain_flow")
         if isinstance(onchain, dict) and onchain:
-            in_pct = float(onchain.get("cex_inflow_pct") or 0.0)
-            in_usd = float(onchain.get("cex_inflow_usd") or 0.0)
+            in_pct = float(onchain.get("realized_1h_pct", onchain.get("cex_inflow_pct") or 0.0))
+            in_usd = float(onchain.get("realized_1h_usd", onchain.get("cex_inflow_usd") or 0.0))
+            r24_usd = float(onchain.get("realized_24h_live_usd") or 0.0)
             split_n = int(onchain.get("max_split_recipients") or 0)
             split_pct = float(onchain.get("max_split_pct") or 0.0)
-            if in_pct >= 0.20 or in_usd >= 50_000.0:
+            if in_pct >= 0.20 or in_usd >= 150_000.0:
                 factors.append(
                     RiskFactorHit(
                         code="onchain_cex_inflow",
                         points=3,
-                        label_zh=f"链上大额充进交易所({in_pct:.2f}%)",
-                        detail=f"CEX inflow {in_pct:.2f}% (~${in_usd:,.0f})",
+                        label_zh=f"链上大额进所/卖池({in_pct:.2f}%,约{in_usd/10_000.0:.1f}万U)",
+                        detail=f"Realized CEX/DEX outflow {in_pct:.2f}% (~${in_usd:,.0f})",
+                    )
+                )
+            elif in_usd >= 50_000.0:
+                factors.append(
+                    RiskFactorHit(
+                        code="onchain_cex_inflow_early",
+                        points=2,
+                        label_zh=f"链上初现进所/卖池(约{in_usd/10_000.0:.1f}万U)",
+                        detail=f"Early realized CEX/DEX outflow {in_pct:.2f}% (~${in_usd:,.0f})",
+                    )
+                )
+            elif r24_usd >= 150_000.0:
+                factors.append(
+                    RiskFactorHit(
+                        code="onchain_realized_24h",
+                        points=2,
+                        label_zh=f"24h链上累计进所/卖池(约{r24_usd/10_000.0:.1f}万U)",
+                        detail=f"24h cumulative realized outflow ~${r24_usd:,.0f}",
                     )
                 )
             elif split_n >= 3 and split_pct >= 0.25 and (price_mult_30d is None or price_mult_30d >= 1.8):
@@ -249,6 +275,104 @@ class RiskScorer:
                 )
             )
 
+        # Factor 6: Extreme positive funding crowding OR confirmed 15m solid breakdown (+1 to +2 pts)
+        if snapshot.funding_rate is not None and snapshot.funding_rate >= 0.0010:
+            fr_pct = snapshot.funding_rate * 100.0
+            factors.append(
+                RiskFactorHit(
+                    code="extreme_positive_funding",
+                    points=2,
+                    label_zh=f"极端正资费过热({fr_pct:+.3f}%)",
+                    detail=f"Funding rate {fr_pct:+.4f}% (>= +0.10%)",
+                )
+            )
+        elif snapshot.funding_rate is not None and snapshot.funding_rate >= 0.0005:
+            fr_pct = snapshot.funding_rate * 100.0
+            factors.append(
+                RiskFactorHit(
+                    code="elevated_positive_funding",
+                    points=1,
+                    label_zh=f"偏高正资费({fr_pct:+.3f}%)",
+                    detail=f"Funding rate {fr_pct:+.4f}% (>= +0.05%)",
+                )
+            )
+
+        ms = snapshot.extra_signals.get("microstructure")
+        if isinstance(ms, dict) and ms.get("bar15m_classification") == "solid_breakdown":
+            regime = str(ms.get("regime_4h") or "unknown")
+            if regime == "bearish" or (price_mult_30d is not None and price_mult_30d >= 2.2):
+                body_p = float(ms.get("bar15m_body_pct") or 0.0)
+                factors.append(
+                    RiskFactorHit(
+                        code="solid_15m_breakdown",
+                        points=1,
+                        label_zh=f"15m实心破位无收回({body_p:+.1f}%)",
+                        detail=f"15m solid breakdown {body_p:+.2f}% in {regime} regime",
+                    )
+                )
+
+        # Factor 7: Cross-exchange external spot distribution / perp-spot basis detachment (+2 to +5 pts)
+        cx = snapshot.extra_signals.get("cross_exchange_spot")
+        if isinstance(cx, dict) and cx.get("status") not in (None, "unavailable"):
+            eff_prem = float(cx.get("effective_premium_pct") or 0.0)
+            worst_prem = float(cx.get("worst_major_premium_pct") or 0.0)
+            lead_venue = str(cx.get("lead_venue") or "外所现货")
+            worst_venue = str(cx.get("worst_major_venue") or lead_venue)
+            spot_1h = cx.get("spot_chg_1h_pct")
+            div_1h = cx.get("spot_perp_1h_divergence_pct")
+            velocity_dump = (
+                spot_1h is not None
+                and div_1h is not None
+                and float(spot_1h) <= -6.0
+                and float(div_1h) >= 5.0
+            )
+            if eff_prem >= 15.0 or worst_prem >= 20.0:
+                ref_v = worst_venue if worst_prem > eff_prem else lead_venue
+                ref_p = max(eff_prem, worst_prem)
+                factors.append(
+                    RiskFactorHit(
+                        code="cross_exchange_spot_dump_extreme",
+                        points=3,
+                        label_zh=f"外所现货极端脱锚砸盘({ref_v}较合约折价{ref_p:.1f}%)",
+                        detail=f"Extreme perp-vs-spot detachment: +{ref_p:.2f}% over {ref_v}",
+                    )
+                )
+                factors.append(
+                    RiskFactorHit(
+                        code="perp_isolated_premium_trap",
+                        points=2,
+                        label_zh="币安合约高位孤立托盘(谨防补跌归零)",
+                        detail=f"Effective perp premium +{eff_prem:.2f}% vs external spot VWAP",
+                    )
+                )
+            elif eff_prem >= 8.0 or worst_prem >= 12.0 or velocity_dump:
+                ref_v = worst_venue if (worst_prem >= 12.0 and worst_prem > eff_prem) else lead_venue
+                ref_p = max(eff_prem, worst_prem if worst_prem >= 12.0 else 0.0)
+                if velocity_dump and ref_p < 8.0:
+                    lbl = f"外所现货1h放量急砸({float(spot_1h):+.1f}%)而合约坚挺"
+                else:
+                    lbl = f"外所现货大幅折价出货({ref_v}较合约低{ref_p:.1f}%)"
+                factors.append(
+                    RiskFactorHit(
+                        code="cross_exchange_spot_dump",
+                        points=4,
+                        label_zh=lbl,
+                        detail=(
+                            f"External spot dump: eff_prem={eff_prem:+.2f}%, "
+                            f"worst_major={worst_prem:+.2f}%, spot_1h={spot_1h}, div_1h={div_1h}"
+                        ),
+                    )
+                )
+            elif eff_prem >= 4.0:
+                factors.append(
+                    RiskFactorHit(
+                        code="cross_exchange_spot_divergence",
+                        points=2,
+                        label_zh=f"外所现货折价预警({lead_venue}比合约低{eff_prem:.1f}%)",
+                        detail=f"Perp premium +{eff_prem:.2f}% above external spot ({lead_venue})",
+                    )
+                )
+
         total_score = sum(f.points for f in factors)
         if total_score >= self.p0_score_threshold and len(factors) >= self.p0_min_factors:
             tier = "P0"
@@ -257,4 +381,47 @@ class RiskScorer:
         else:
             tier = "P2"
 
-        return RiskAssessment(score=total_score, tier=tier, factors=factors)
+        # Main-wave short-squeeze anti-premature-exit calibration:
+        # During a mid-trend squeeze where retail is overwhelmingly short (L/S < 0.70),
+        # external spot is aligned (<3.5% premium), and NO structural breakdown/unwind or
+        # mega on-chain dump (>=0.50% supply/1h) has occurred, cap pure zone+funding+minor-inflow
+        # alerts at P1 (trailing take-profit watch) rather than firing P0 emergency exit.
+        dampened_from_p0 = False
+        note_zh = ""
+        if tier == "P0" and snapshot.long_short_ratio is not None and snapshot.long_short_ratio < 0.70:
+            factor_codes = {f.code for f in factors}
+            hard_breakdown_codes = {
+                "oi_unwind_drop",
+                "whale_cost_breakdown",
+                "whale_long_reduction",
+                "long_liquidation_wave",
+                "aggressive_sell_dump",
+                "solid_15m_breakdown",
+                "cross_exchange_spot_dump",
+                "cross_exchange_spot_dump_extreme",
+                "perp_isolated_premium_trap",
+            }
+            cx_eff = float(cx.get("effective_premium_pct") or 0.0) if isinstance(cx, dict) else 0.0
+            cx_worst = float(cx.get("worst_major_premium_pct") or 0.0) if isinstance(cx, dict) else 0.0
+            oc_1h_pct = (
+                float(onchain.get("realized_1h_pct", onchain.get("cex_inflow_pct") or 0.0))
+                if isinstance(onchain, dict)
+                else 0.0
+            )
+            if (
+                not (factor_codes & hard_breakdown_codes)
+                and cx_eff < 3.5
+                and cx_worst < 6.0
+                and oc_1h_pct < 0.50
+            ):
+                tier = "P1"
+                dampened_from_p0 = True
+                note_zh = f"散户极度偏空(L/S={snapshot.long_short_ratio:.2f})且外所基差正常无破位，暂压P1分批止盈/移动止损"
+
+        return RiskAssessment(
+            score=total_score,
+            tier=tier,
+            factors=factors,
+            dampened_from_p0=dampened_from_p0,
+            note_zh=note_zh,
+        )

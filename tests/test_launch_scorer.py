@@ -1,0 +1,508 @@
+"""Unit tests for upgraded 0-100% LaunchScorer, 1x-spot entry planning, PNG pruning, and async dispatch."""
+
+from __future__ import annotations
+
+import os
+import tempfile
+import threading
+import time
+import unittest
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+from config.settings import Layer1Config, Layer3Config
+from config.watchlist import CoinConfig
+from layer1.detector import AnomalyDetector
+from layer1.launch_scorer import LaunchScorer
+from layer2.interface import TriggerHandler
+from layer3.alert_manager import Layer3AlertManager
+from layer3.card_renderer import build_alert_card_html, prune_old_cards
+from layer3.channels import AlertChannel, DeliveryResult
+from utils.models import AnomalyHit, Layer2Judgment, MarketSnapshot, TriggerEvent
+from utils.pipeline import MonitorPipeline
+
+NOW = datetime(2026, 12, 26, 10, 0, 0, tzinfo=timezone.utc)
+
+
+def _snap(
+    symbol: str = "CATI",
+    *,
+    price: float = 0.0387,
+    quote_volume_24h: float = 10_000_000.0,
+    open_interest: float = 200_000_000.0,
+    open_interest_value: float = 8_000_000.0,
+    long_short_ratio: float | None = 1.15,
+    top_trader_ls: float | None = 1.55,
+    funding_rate: float | None = 0.00005,
+    whale_short_avg: float | None = None,
+    whale_short_qty: float | None = None,
+    sm_net_1h: float | None = None,
+    ms: dict | None = None,
+    cx: dict | None = None,
+    oc: dict | None = None,
+    ts: datetime = NOW,
+) -> MarketSnapshot:
+    extra: dict = {}
+    if ms is not None:
+        extra["microstructure"] = ms
+    if cx is not None:
+        extra["cross_exchange_spot"] = cx
+    if oc is not None:
+        extra["onchain_flow"] = oc
+    return MarketSnapshot(
+        symbol=symbol,
+        binance_symbol=f"{symbol}USDT",
+        timestamp=ts,
+        price=price,
+        volume_24h=quote_volume_24h / max(price, 1e-9),
+        quote_volume_24h=quote_volume_24h,
+        open_interest=open_interest,
+        open_interest_value=open_interest_value,
+        long_short_ratio=long_short_ratio,
+        top_trader_long_short_ratio=top_trader_ls,
+        funding_rate=funding_rate,
+        whale_short_avg_price=whale_short_avg,
+        whale_short_qty=whale_short_qty,
+        smart_money_net_1h_usd=sm_net_1h,
+        extra_signals=extra,
+    )
+
+
+class TestLaunchScorerAndOptimizations(unittest.TestCase):
+    def test_sleeping_multi_month_base_is_silent_base_watch_no_alert(self) -> None:
+        scorer = LaunchScorer()
+        # FOLKS-like static base: extreme OI/Vol 6.86x, tight ribbon, but sleeping volume (0.62x 7d)
+        snap = _snap(
+            "FOLKS",
+            price=2.65,
+            long_short_ratio=1.20,
+            top_trader_ls=1.60,
+            ms={
+                "oi_to_24h_vol_ratio": 6.86,
+                "peak_oi_to_24h_vol_ratio": 6.86,
+                "regime_4h": "bullish",
+                "ema_ribbon_gap_pct": 3.2,
+                "bar4h_change_pct": 0.8,
+                "bar4h_vol_mult_7d": 0.62,
+                "vol_24h_vs_7d_ratio": 0.62,
+                "washout_low_72h": 2.40,
+            },
+        )
+        res = scorer.evaluate(snap)
+        self.assertEqual(res.stage, "BASE_WATCH")
+        self.assertFalse(res.should_alert)
+
+        # Detector must NOT emit a push alert for silent BASE_WATCH
+        det = AnomalyDetector(Layer1Config(), rules=[])
+        coin = CoinConfig(symbol="FOLKS", binance_symbol="FOLKSUSDT")
+        self.assertIsNone(det.evaluate(coin, snap))
+
+    def test_pre_liftoff_catches_cati_early_wakeup_with_spot_plan(self) -> None:
+        scorer = LaunchScorer()
+        # CATI 12-23 04:00 early wakeup: +8.2%, 3.6x 7d vol, ribbon 1.69%, broke 7d high, oi/vol 0.88x
+        snap = _snap(
+            "CATI",
+            price=0.0387,
+            long_short_ratio=1.24,
+            top_trader_ls=1.55,
+            ms={
+                "oi_to_24h_vol_ratio": 0.88,
+                "peak_oi_to_24h_vol_ratio": 2.82,
+                "regime_4h": "bullish",
+                "ema20_4h": 0.0362,
+                "ema50_4h": 0.0356,
+                "ema_ribbon_gap_pct": 1.69,
+                "high_7d": 0.0380,
+                "broke_7d_high": True,
+                "broke_3d_high": True,
+                "bar4h_open": 0.0358,
+                "bar4h_close": 0.0387,
+                "bar4h_change_pct": 8.2,
+                "bar4h_vol_mult_7d": 3.6,
+                "oi_change_4h_pct": 3.5,
+                "oi_change_12h_pct": 4.0,
+                "ls_change_4h_pct": -0.3,
+                "washout_low_72h": 0.03388,
+            },
+        )
+        res = scorer.evaluate(snap)
+        self.assertTrue(res.should_alert)
+        self.assertIn(res.stage, {"PRE_LIFTOFF", "IGNITION"})
+        self.assertGreaterEqual(res.confidence_pct, 70)
+        self.assertIsNotNone(res.entry_plan)
+        assert res.entry_plan is not None
+        self.assertIsNotNone(res.entry_plan.stop_loss_pct)
+        self.assertLess(res.entry_plan.invalidation_price or 999, 0.03388)
+
+    def test_ignition_catches_full_squeeze_breakout_above_85_pct(self) -> None:
+        scorer = LaunchScorer()
+        snap = _snap(
+            "IDOL",
+            price=0.0315,
+            long_short_ratio=0.87,
+            top_trader_ls=1.56,
+            whale_short_avg=0.0230,
+            whale_short_qty=20_000_000.0,
+            ms={
+                "oi_to_24h_vol_ratio": 0.50,
+                "peak_oi_to_24h_vol_ratio": 2.50,
+                "regime_4h": "bullish",
+                "ema20_4h": 0.0285,
+                "ema50_4h": 0.0279,
+                "ema_ribbon_gap_pct": 2.1,
+                "high_7d": 0.0305,
+                "broke_7d_high": True,
+                "bar4h_open": 0.0295,
+                "bar4h_close": 0.0315,
+                "bar4h_change_pct": 6.8,
+                "bar4h_vol_mult_7d": 8.2,
+                "oi_change_4h_pct": 14.2,
+                "oi_change_12h_pct": 18.0,
+                "ls_change_4h_pct": -18.4,
+                "washout_low_72h": 0.023333,
+            },
+        )
+        res = scorer.evaluate(snap)
+        self.assertEqual(res.stage, "IGNITION")
+        self.assertTrue(res.should_alert)
+        self.assertGreaterEqual(res.confidence_pct, 85)
+
+    def test_idol_fake_breakout_and_hmstr_retail_crowding_are_blocked(self) -> None:
+        scorer = LaunchScorer()
+        # Case 1: IDOL 12-15 fake breakout (+20.4%, OI only +2.9%, retail LS 1.92 rising)
+        idol_trap = scorer.evaluate(
+            _snap(
+                "IDOL",
+                price=0.031969,
+                long_short_ratio=1.92,
+                top_trader_ls=1.59,
+                ms={
+                    "regime_4h": "bullish",
+                    "bar4h_open": 0.026546,
+                    "bar4h_close": 0.031969,
+                    "bar4h_change_pct": 20.4,
+                    "bar4h_vol_mult_7d": 4.1,
+                    "oi_change_4h_pct": 2.9,
+                    "oi_change_12h_pct": -1.5,
+                    "ls_change_4h_pct": 3.2,
+                },
+            )
+        )
+        self.assertFalse(idol_trap.should_alert)
+        self.assertTrue(idol_trap.fake_breakout_trap)
+
+        # Case 2: HMSTR crowded retail chasing (retail LS 2.29 >> top LS 1.57)
+        hmstr_trap = scorer.evaluate(
+            _snap(
+                "HMSTR",
+                price=0.0025,
+                long_short_ratio=2.29,
+                top_trader_ls=1.57,
+                ms={
+                    "regime_4h": "bullish",
+                    "ema_ribbon_gap_pct": 2.27,
+                    "bar4h_change_pct": 6.0,
+                    "bar4h_vol_mult_7d": 3.84,
+                    "oi_change_4h_pct": 4.0,
+                },
+            )
+        )
+        self.assertFalse(hmstr_trap.should_alert)
+        self.assertTrue(hmstr_trap.fake_breakout_trap)
+
+    def test_safety_veto_blocks_launch_when_external_spot_dumps_or_p0(self) -> None:
+        scorer = LaunchScorer()
+        base_ms = {
+            "regime_4h": "bullish",
+            "ema_ribbon_gap_pct": 2.0,
+            "broke_7d_high": True,
+            "bar4h_open": 1.70,
+            "bar4h_close": 2.10,
+            "bar4h_change_pct": 23.0,
+            "bar4h_vol_mult_7d": 5.0,
+            "oi_change_4h_pct": 21.4,
+            "ls_change_4h_pct": -15.0,
+        }
+        veto_cx = scorer.evaluate(
+            _snap(
+                "EVAA",
+                price=2.10,
+                ms=base_ms,
+                cx={"status": "warn", "effective_premium_pct": 6.5, "lead_venue": "Gate"},
+            )
+        )
+        self.assertTrue(veto_cx.vetoed)
+        self.assertFalse(veto_cx.should_alert)
+
+        veto_p0 = scorer.evaluate(
+            _snap("EVAA", price=2.10, ms=base_ms),
+            risk_assessment={"tier": "P0", "score": 8},
+        )
+        self.assertTrue(veto_p0.vetoed)
+        self.assertFalse(veto_p0.should_alert)
+
+    def test_detector_emits_high_conf_launch_with_dedup_and_renders_card_banner(self) -> None:
+        det = AnomalyDetector(Layer1Config(), rules=[])
+        coin = CoinConfig(symbol="SKYAI", binance_symbol="SKYAIUSDT")
+        s1 = _snap(
+            "SKYAI",
+            price=0.0653,
+            long_short_ratio=0.91,
+            top_trader_ls=1.35,
+            whale_short_avg=0.061,
+            whale_short_qty=10_000_000.0,
+            ms={
+                "oi_to_24h_vol_ratio": 0.23,
+                "peak_oi_to_24h_vol_ratio": 1.75,
+                "regime_4h": "bullish",
+                "ema_ribbon_gap_pct": 3.5,
+                "broke_7d_high": True,
+                "bar4h_open": 0.05714,
+                "bar4h_close": 0.0653,
+                "bar4h_change_pct": 14.3,
+                "bar4h_vol_mult_7d": 6.2,
+                "oi_change_4h_pct": 14.0,
+                "oi_change_12h_pct": 28.0,
+                "ls_change_4h_pct": -22.0,
+                "washout_low_72h": 0.04812,
+            },
+            ts=NOW,
+        )
+        ev1 = det.evaluate(coin, s1)
+        self.assertIsNotNone(ev1)
+        assert ev1 is not None
+        self.assertEqual(ev1.priority, "P1")
+        self.assertTrue(any(h.rule_name in {"launch_pre_liftoff", "launch_ignition"} for h in ev1.anomalies))
+
+        # 5 minutes later with same stage/confidence -> deduplicated
+        s2 = _snap(
+            "SKYAI",
+            price=0.0655,
+            long_short_ratio=0.91,
+            top_trader_ls=1.35,
+            whale_short_avg=0.061,
+            whale_short_qty=10_000_000.0,
+            ms=dict(s1.extra_signals["microstructure"]),
+            ts=NOW + timedelta(minutes=5),
+        )
+        self.assertIsNone(det.evaluate(coin, s2))
+
+        html_doc, _ = build_alert_card_html("SKYAI", s1, anomalies=ev1.anomalies)
+        self.assertIn("无杠杆现货买点区间", html_doc)
+        self.assertIn("置信度依据", html_doc)
+
+    def test_prune_old_cards_bounds_file_count_and_age(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            now_ts = time.time()
+            for i in range(10):
+                p = d / f"card_{i}.png"
+                p.write_bytes(b"pngdata")
+                os.utime(p, (now_ts - i * 60, now_ts - i * 60))
+            removed = prune_old_cards(d, keep_latest=4, max_age_hours=24.0)
+            self.assertEqual(removed, 6)
+            remaining = sorted(p.name for p in d.glob("*.png"))
+            self.assertEqual(remaining, ["card_0.png", "card_1.png", "card_2.png", "card_3.png"])
+
+    def test_async_pipeline_dispatches_non_blocking_and_dedups_inflight(self) -> None:
+        started = threading.Event()
+        release = threading.Event()
+
+        class _SlowL2(TriggerHandler):
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def handle_trigger(self, event: TriggerEvent) -> Layer2Judgment:
+                self.calls += 1
+                started.set()
+                release.wait(timeout=2.0)
+                return Layer2Judgment(
+                    event_id=event.event_id,
+                    symbol=event.symbol,
+                    passed=True,
+                    reason="放量确认偏多",
+                    sentiment="bullish",
+                    confidence=0.85,
+                )
+
+        class _StubChan(AlertChannel):
+            def __init__(self) -> None:
+                self.sent = 0
+
+            @property
+            def name(self) -> str:
+                return "stub"
+
+            def send(self, symbol: str, message: str, *, metadata=None) -> DeliveryResult:
+                self.sent += 1
+                return DeliveryResult(True, "stub", "ok")
+
+        l2 = _SlowL2()
+        chan = _StubChan()
+        with tempfile.TemporaryDirectory() as tmp:
+            l3 = Layer3AlertManager(
+                Layer3Config(
+                    quiet_hours_enabled=False,
+                    decision_log_path=None,
+                    cooldown_state_path=Path(tmp) / "cd.json",
+                ),
+                channel=chan,
+                dry_run=False,
+            )
+            pipe = MonitorPipeline(l2, l3, async_dispatch=True)
+            hit = AnomalyHit("launch_ignition", "launch_confidence_pct", 90.0, 0.0, 85.0, "high", "test")
+            ev = TriggerEvent("SKYAI", "SKYAIUSDT", _snap(), [hit], priority="P1")
+            try:
+                t0 = time.monotonic()
+                pipe.handle_trigger(ev)
+                elapsed = time.monotonic() - t0
+                self.assertLess(elapsed, 0.3)
+                self.assertTrue(started.wait(timeout=1.0))
+                pipe.handle_trigger(ev)
+                release.set()
+            finally:
+                pipe.close(wait=True)
+
+        self.assertEqual(l2.calls, 1)
+        self.assertEqual(chan.sent, 1)
+
+    def test_provider_key_contract_end_to_end(self) -> None:
+        """Guard against signal-key mismatches between real providers and scorers."""
+        from config.settings import CrossExchangeConfig, OnChainConfig
+        from layer1.cross_exchange import CrossExchangeSignalProvider
+        from layer1.cycle_stage import CycleStageSignalProvider
+        from layer1.microstructure import MicrostructureSignalProvider
+        from layer1.onchain import OnChainSignalProvider
+
+        cx_key = CrossExchangeSignalProvider(CrossExchangeConfig()).name
+        oc_key = OnChainSignalProvider(OnChainConfig()).name
+        ms_key = MicrostructureSignalProvider().name
+        cs_key = CycleStageSignalProvider().name
+        self.assertEqual((cx_key, oc_key, ms_key, cs_key), ("cross_exchange_spot", "onchain_flow", "microstructure", "cycle_stage"))
+
+        det = AnomalyDetector(Layer1Config(), rules=[])
+        snap = _snap(
+            "EVAA",
+            price=17.5,
+            long_short_ratio=1.8,
+            funding_rate=0.0008,
+        )
+        snap.low_30d = 1.1
+        snap.extra_signals[cx_key] = {
+            "status": "critical",
+            "effective_premium_pct": 9.5,
+            "worst_major_premium_pct": 9.5,
+            "lead_venue": "Gate",
+            "lead_price": 15.98,
+        }
+        snap.extra_signals[oc_key] = {
+            "chain": "bsc",
+            "realized_1h_usd": 180_000.0,
+            "realized_1h_pct": 0.35,
+            "cex_inflow_usd": 180_000.0,
+            "cex_inflow_pct": 0.35,
+        }
+        snap.extra_signals[ms_key] = {
+            "regime_4h": "bullish",
+            "bar4h_change_pct": 12.0,
+            "bar4h_vol_mult_7d": 5.0,
+            "oi_change_4h_pct": 20.0,
+        }
+
+        ev = det.evaluate(CoinConfig(symbol="EVAA", binance_symbol="EVAAUSDT"), snap)
+        self.assertIsNotNone(ev)
+        assert ev is not None
+        self.assertEqual(ev.priority, "P0")
+        risk_codes = {f["code"] for f in ev.extra_context["risk_assessment"]["factors"]}
+        self.assertIn("cross_exchange_spot_dump", risk_codes)
+        self.assertIn("onchain_cex_inflow", risk_codes)
+        self.assertTrue(ev.extra_context["launch_assessment"]["vetoed"])
+        self.assertFalse(ev.extra_context["launch_assessment"]["should_alert"])
+
+    def test_folks_highlight_precision_trigger_basis_and_sleepy_funding_guard(self) -> None:
+        """Exact regression test for FOLKS screenshot: no ghost highlights + explicit trigger value."""
+        from layer1.microstructure import ConcentrationFundingRule
+        from layer3.card_renderer import _detect_highlights, _detect_trigger_rows
+
+        # Replicate exact FOLKS 21:27 snapshot: +0.0605% FR, -1.95% 24h, taker=0.39, short underwater -14.3%, SM 1h +$255
+        snap = _snap(
+            "FOLKS",
+            price=2.669,
+            quote_volume_24h=1_141_800.0,
+            open_interest_value=7_019_200.0,
+            long_short_ratio=2.11,
+            top_trader_ls=1.40,
+            funding_rate=0.000605,
+            whale_short_avg=2.33546,
+            whale_short_qty=179_000.0,
+            sm_net_1h=255.0,
+            ms={"oi_to_24h_vol_ratio": 6.15, "regime_4h": "bullish", "oi_change_12h_pct": -1.4},
+        )
+        snap.price_change_pct_24h = -1.95
+        snap.low_30d = 2.085
+        snap.taker_buy_sell_ratio = 0.39
+        snap.interval_volume = 600.0
+
+        # 1) Sleepy -1.95% coin at +0.0605% must NOT spam funding_extreme_high; +0.08% MUST still fire
+        rule = ConcentrationFundingRule(cooldown_seconds=4 * 3600.0)
+        coin = CoinConfig(symbol="FOLKS", binance_symbol="FOLKSUSDT")
+        self.assertIsNone(rule.evaluate(snap, (), Layer1Config().thresholds, coin))
+        snap_hot = _snap("FOLKS", price=2.669, funding_rate=0.00081)
+        self.assertIsNotNone(rule.evaluate(snap_hot, (), Layer1Config().thresholds, coin))
+
+        # 2) When funding_extreme_high DOES fire, ONLY 'funding' card & 'funding_rate' row highlight!
+        hit = AnomalyHit(
+            rule_name="funding_extreme_high",
+            metric="funding_rate_pct",
+            current_value=0.0605,
+            baseline_value=0.01,
+            threshold=0.06,
+            severity="medium",
+            description="Extreme positive funding +0.0605%",
+            metadata={"funding_rate_pct": 0.0605, "funding_annualized_pct": 66.3},
+        )
+        risk_p2 = {"tier": "P2", "score": 1, "factors": [{"code": "elevated_positive_funding", "points": 1}]}
+        hl = _detect_highlights([hit], snap, risk_p2)
+        rows = _detect_trigger_rows([hit], risk_p2)
+        self.assertEqual(hl, {"funding"})
+        self.assertEqual(rows, {"funding_rate"})
+
+        # 3) Both PNG card and Telegram caption explicitly tell user WHY and WHICH VALUE triggered!
+        html_doc, _ = build_alert_card_html("FOLKS", snap, anomalies=[hit], risk=risk_p2)
+        self.assertIn("⚡ 触发数值", html_doc)
+        self.assertIn("+0.0605%", html_doc)
+        self.assertIn("kv-row kv-hit", html_doc)
+        self.assertNotIn("抛压/资金流出", html_doc)
+        self.assertNotIn("空头贴成本线", html_doc)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            mgr = Layer3AlertManager(
+                Layer3Config(
+                    quiet_hours_enabled=False,
+                    decision_log_path=None,
+                    cooldown_state_path=Path(tmp) / "cd.json",
+                ),
+                dry_run=True,
+            )
+            ev = TriggerEvent("FOLKS", "FOLKSUSDT", snap, [hit], priority="P2", extra_context={"risk_assessment": risk_p2})
+            jud = Layer2Judgment(ev.event_id, "FOLKS", True, "正资费偏高注意洗多", "bearish", 0.8)
+            caption, _ = mgr.format_plain_caption(ev, jud)
+            self.assertIn("⚡ 触发数值：资金费率 +0.0605%", caption)
+
+        # 4) Verify short_cost_breakout highlights whale_short + short_cost row
+        sc_hit = AnomalyHit(
+            rule_name="short_cost_breakout",
+            metric="price_vs_short_avg",
+            current_value=2.669,
+            baseline_value=2.33546,
+            threshold=2.33546,
+            severity="high",
+            description="Short cost breakout",
+            metadata={"whale_short_avg_price": 2.33546, "whale_short_count": 46},
+        )
+        self.assertIn("whale_short", _detect_highlights([sc_hit], snap, {}))
+        self.assertIn("short_cost", _detect_trigger_rows([sc_hit], {}))
+
+
+if __name__ == "__main__":
+    unittest.main()

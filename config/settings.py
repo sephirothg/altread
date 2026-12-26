@@ -7,18 +7,6 @@ from pathlib import Path
 
 from utils.env import get_bool, get_float, get_int, get_str, load_dotenv
 
-DEFAULT_NEWS_RSS_URLS: tuple[str, ...] = (
-    "https://cointelegraph.com/rss",
-    "https://www.coindesk.com/arc/outboundfeeds/rss/",
-    "https://decrypt.co/feed",
-)
-DEFAULT_REDDIT_SUBREDDITS: tuple[str, ...] = (
-    "CryptoCurrency",
-    "CryptoMarkets",
-    "altcoin",
-    "binance",
-)
-
 
 def _split_csv(raw: str, default: tuple[str, ...] = ()) -> tuple[str, ...]:
     if not raw.strip():
@@ -32,7 +20,7 @@ class BinanceConfig:
     base_url: str = "https://fapi.binance.com"
     api_key: str = ""
     api_secret: str = ""
-    timeout_seconds: float = 10.0
+    timeout_seconds: float = 5.0
     request_delay_ms: int = 100
     ls_ratio_period: str = "5m"
 
@@ -110,14 +98,8 @@ class Layer2Config:
     ollama_disable_thinking: bool = True
     lookback_hours: int = 2
     min_confidence: float = 0.60
-    source_timeout_seconds: float = 10.0
-    news_rss_urls: tuple[str, ...] = DEFAULT_NEWS_RSS_URLS
-    cryptopanic_api_token: str = ""
-    reddit_subreddits: tuple[str, ...] = DEFAULT_REDDIT_SUBREDDITS
-    reddit_user_agent: str = "windows:altcoin-monitor:v0.2 (by /u/local_monitor)"
+    source_timeout_seconds: float = 6.0
     binance_square_search_url: str = ""
-    x_bearer_token: str = ""
-    x_rss_bridge_urls: tuple[str, ...] = ()
 
 
 @dataclass(slots=True)
@@ -132,16 +114,16 @@ class Layer3Config:
     quiet_hours_end_bj: int = 9
     cooldown_state_path: Path = Path("data/cooldown_state.json")
     decision_log_path: Path = Path("logs/decisions.jsonl")
-    imessage_enabled: bool = False
-    imessage_transport: str = "auto"  # auto | webhook | ssh
-    imessage_timeout_seconds: float = 15.0
-    mac_mini_tailscale_host: str = ""
-    mac_mini_ssh_port: int = 22
-    mac_mini_ssh_user: str = ""
-    mac_mini_ssh_key_path: str = ""
-    imessage_recipient: str = ""
-    imessage_webhook_url: str = ""
-    imessage_api_token: str = ""
+    cards_keep_latest: int = 15
+    cards_max_age_hours: float = 24.0
+    telegram_enabled: bool = False
+    telegram_bot_token: str = ""
+    telegram_chat_ids: tuple[str, ...] = ()
+    telegram_allowed_chat_ids: tuple[str, ...] = ()
+    telegram_polling_enabled: bool = True
+    telegram_auto_subscribe: bool = True
+    telegram_subscribers_path: Path = Path("data/telegram_chats.json")
+    telegram_timeout_seconds: float = 15.0
 
 
 @dataclass(slots=True)
@@ -160,6 +142,18 @@ class OnChainConfig:
 
 
 @dataclass(slots=True)
+class CrossExchangeConfig:
+    enabled: bool = True
+    warn_premium_pct: float = 4.0
+    critical_premium_pct: float = 8.0
+    min_venue_vol_usd: float = 250000.0
+    min_dex_vol_usd: float = 100000.0
+    cache_ttl_seconds: float = 90.0
+    timeout_seconds: float = 8.0
+    include_dex: bool = True
+
+
+@dataclass(slots=True)
 class LoggingConfig:
     level: str = "INFO"
     log_file: Path = Path("logs/monitor.log")
@@ -175,6 +169,7 @@ class AppConfig:
     layer2: Layer2Config = field(default_factory=Layer2Config)
     layer3: Layer3Config = field(default_factory=Layer3Config)
     onchain: OnChainConfig = field(default_factory=OnChainConfig)
+    cross_exchange: CrossExchangeConfig = field(default_factory=CrossExchangeConfig)
     logging: LoggingConfig = field(default_factory=LoggingConfig)
 
 
@@ -205,7 +200,7 @@ def load_config(env_path: str | Path = ".env") -> AppConfig:
             base_url=get_str("BINANCE_FUTURES_BASE_URL", "https://fapi.binance.com").rstrip("/"),
             api_key=get_str("BINANCE_API_KEY", ""),
             api_secret=get_str("BINANCE_API_SECRET", ""),
-            timeout_seconds=get_float("BINANCE_TIMEOUT_SECONDS", 10.0),
+            timeout_seconds=get_float("BINANCE_TIMEOUT_SECONDS", 5.0),
             request_delay_ms=get_int("BINANCE_REQUEST_DELAY_MS", 100),
             ls_ratio_period=get_str("BINANCE_LS_RATIO_PERIOD", "5m"),
         ),
@@ -224,17 +219,8 @@ def load_config(env_path: str | Path = ".env") -> AppConfig:
             ollama_disable_thinking=get_bool("OLLAMA_DISABLE_THINKING", True),
             lookback_hours=get_int("LAYER2_LOOKBACK_HOURS", 2),
             min_confidence=get_float("LAYER2_MIN_CONFIDENCE", 0.60),
-            source_timeout_seconds=get_float("LAYER2_SOURCE_TIMEOUT_SECONDS", 10.0),
-            news_rss_urls=_split_csv(get_str("LAYER2_NEWS_RSS_URLS", ""), DEFAULT_NEWS_RSS_URLS),
-            cryptopanic_api_token=get_str("CRYPTOPANIC_API_TOKEN", ""),
-            reddit_subreddits=_split_csv(get_str("REDDIT_SUBREDDITS", ""), DEFAULT_REDDIT_SUBREDDITS),
-            reddit_user_agent=get_str(
-                "REDDIT_USER_AGENT",
-                "windows:altcoin-monitor:v0.2 (by /u/local_monitor)",
-            ),
+            source_timeout_seconds=get_float("LAYER2_SOURCE_TIMEOUT_SECONDS", 6.0),
             binance_square_search_url=get_str("BINANCE_SQUARE_SEARCH_URL", ""),
-            x_bearer_token=get_str("X_BEARER_TOKEN", ""),
-            x_rss_bridge_urls=_split_csv(get_str("X_RSS_BRIDGE_URLS", ""), ()),
         ),
         layer3=Layer3Config(
             enabled=get_bool("LAYER3_ENABLED", True),
@@ -247,16 +233,18 @@ def load_config(env_path: str | Path = ".env") -> AppConfig:
             quiet_hours_end_bj=get_int("QUIET_HOURS_END_BJ", 9),
             cooldown_state_path=Path(get_str("COOLDOWN_STATE_PATH", "data/cooldown_state.json")),
             decision_log_path=Path(get_str("DECISION_LOG_PATH", "logs/decisions.jsonl")),
-            imessage_enabled=get_bool("IMESSAGE_ENABLED", False),
-            imessage_transport=get_str("IMESSAGE_TRANSPORT", "auto").lower(),
-            imessage_timeout_seconds=get_float("IMESSAGE_TIMEOUT_SECONDS", 15.0),
-            mac_mini_tailscale_host=get_str("MAC_MINI_TAILSCALE_HOST", ""),
-            mac_mini_ssh_port=get_int("MAC_MINI_SSH_PORT", 22),
-            mac_mini_ssh_user=get_str("MAC_MINI_SSH_USER", ""),
-            mac_mini_ssh_key_path=get_str("MAC_MINI_SSH_KEY_PATH", ""),
-            imessage_recipient=get_str("IMESSAGE_RECIPIENT", ""),
-            imessage_webhook_url=get_str("IMESSAGE_WEBHOOK_URL", ""),
-            imessage_api_token=get_str("IMESSAGE_API_TOKEN", ""),
+            cards_keep_latest=get_int("CARDS_KEEP_LATEST", 15),
+            cards_max_age_hours=get_float("CARDS_MAX_AGE_HOURS", 24.0),
+            telegram_enabled=get_bool("TELEGRAM_ENABLED", False),
+            telegram_bot_token=get_str("TELEGRAM_BOT_TOKEN", ""),
+            telegram_chat_ids=_split_csv(get_str("TELEGRAM_CHAT_IDS", ""), ()),
+            telegram_allowed_chat_ids=_split_csv(get_str("TELEGRAM_ALLOWED_CHAT_IDS", ""), ()),
+            telegram_polling_enabled=get_bool("TELEGRAM_POLLING_ENABLED", True),
+            telegram_auto_subscribe=get_bool("TELEGRAM_AUTO_SUBSCRIBE", True),
+            telegram_subscribers_path=Path(
+                get_str("TELEGRAM_SUBSCRIBERS_PATH", "data/telegram_chats.json")
+            ),
+            telegram_timeout_seconds=get_float("TELEGRAM_TIMEOUT_SECONDS", 15.0),
         ),
         onchain=OnChainConfig(
             enabled=get_bool("ONCHAIN_ENABLED", True),
@@ -270,6 +258,16 @@ def load_config(env_path: str | Path = ".env") -> AppConfig:
             timeout_seconds=get_float("ONCHAIN_TIMEOUT_SECONDS", 12.0),
             alchemy_api_key=get_str("ALCHEMY_API_KEY", ""),
             etherscan_api_key=get_str("ETHERSCAN_API_KEY", ""),
+        ),
+        cross_exchange=CrossExchangeConfig(
+            enabled=get_bool("CROSS_EXCHANGE_ENABLED", True),
+            warn_premium_pct=get_float("CROSS_EXCHANGE_WARN_PREMIUM_PCT", 4.0),
+            critical_premium_pct=get_float("CROSS_EXCHANGE_CRITICAL_PREMIUM_PCT", 8.0),
+            min_venue_vol_usd=get_float("CROSS_EXCHANGE_MIN_VENUE_VOL_USD", 250000.0),
+            min_dex_vol_usd=get_float("CROSS_EXCHANGE_MIN_DEX_VOL_USD", 100000.0),
+            cache_ttl_seconds=get_float("CROSS_EXCHANGE_CACHE_TTL_SECONDS", 90.0),
+            timeout_seconds=get_float("CROSS_EXCHANGE_TIMEOUT_SECONDS", 8.0),
+            include_dex=get_bool("CROSS_EXCHANGE_INCLUDE_DEX", True),
         ),
         logging=LoggingConfig(
             level=get_str("LOG_LEVEL", "INFO"),

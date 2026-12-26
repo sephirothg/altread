@@ -1,14 +1,23 @@
 """Pure-Python on-chain large-holder & exchange-flow monitoring extension (0 LLM cost).
 
-Plugs into the 3-layer monitor via ``ExtensionHookBundle``:
-- Layer 1 ``OnChainSignalProvider``: throttled (default every 5m) EVM (Alchemy)
-  and TON (tonapi.io) transfer monitor with automatic top-holder discovery and
-  startup warmup deduplication.
-- Layer 1 ``OnChainAnomalyRule``: detects CEX inflows, CEX outflows, 1-to-many
-  fan-out splits, and large non-exchange transfers/unlocks.
-- Layer 2 ``OnChainContextSource``: forwards structured on-chain event summaries
-  to local Ollama so it can weigh routine unlocks vs. directional flows alongside
-  recent 2-hour news and announcements.
+Architecture principles (zero-miss + zero false-positive internal-shuffle noise):
+- Maintains a rolling 24-hour transfer ledger per coin (populated silently on
+  startup warmup and retained across throttled intervals so downstream risk
+  scoring never has blind minutes between 5m on-chain polls).
+- Strictly separates flows into 4 mutually exclusive buckets (never collapsed
+  into a misleading single net figure):
+    1. ``realized``          — Outgoing to CEX hot/custody wallets OR DEX LP pools
+                               (true sell / cash-out pressure).
+    2. ``redistributed``     — Outgoing to external non-watched wallets (address
+                               rotation / fan-out prep, NOT yet sold on CEX/DEX).
+    3. ``external_inflow``   — Incoming to watched holders from outside the
+                               watched set (incl. CEX withdrawals — true inflow).
+    4. ``internal_shuffle``  — Transfers where BOTH sender & recipient belong to
+                               the watched set (left-hand-to-right-hand moves,
+                               strictly isolated so they never trigger false alerts).
+- Evaluates BOTH rolling 1h AND rolling 24h cumulative totals so slow "ant-moving"
+  splits (e.g., 10 x $20k over several hours) cannot slip beneath single-tx floors.
+- Computes weighted average distribution price vs. current spot price.
 """
 
 from __future__ import annotations
@@ -18,9 +27,11 @@ import logging
 import time
 import urllib.error
 import urllib.request
+import zlib
 from abc import ABC, abstractmethod
 from collections import defaultdict
 from collections.abc import Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from typing import Any
@@ -52,18 +63,78 @@ _GOPLUS_CHAIN_IDS: dict[str, str] = {
     "arbitrum": "42161",
 }
 
-# Common public CEX hot/custody addresses (lowercase) for flow direction tagging.
+# Common public CEX hot/custody addresses (lowercase) across Binance, Gate, Bitget,
+# MEXC, Bybit, OKX, KuCoin, and HTX for EVM (BSC/ETH/ARB/Base) flow tagging.
 DEFAULT_EXCHANGE_ADDRESSES: dict[str, str] = {
+    # Binance & Custody
     "0xc882b111a75c0c657fc507c04fbfcd2cc984f071": "CEX_Hot_1",
     "0x73d8bd54f7cf5fab43fe4ef40a62d390644946db": "CEX_Custody_2",
-    "0x0d0707963952f2fba59dd06f2b425ace40b492fe": "Gate_Hot",
     "0x8894e0a0c962cb723c1976a4421c95949be2d4e3": "Binance_Hot_6",
     "0xe2fc31f816a9b94326492132018c3aecc4a93ae1": "Binance_Hot_7",
     "0xf977814e90da44bfa03b6295a0616a897441acec": "Binance_Hot_8",
     "0x28c6c06298d514db089934071355e5743bf21d60": "Binance_Hot_14",
+    "0x21a31ee1afc51d94c2efccaa2092ad1028285549": "Binance_Hot_15",
+    "0xdfd5293d8e347dfe59e90efd55b2956a1343963d": "Binance_Hot_16",
+    "0x5a52e96bacdabb82fd05763e25335261b270efcb": "Binance_Hot_20",
+    "0x3c783c21a0383057d128bae431894a5c19f9cf06": "Binance_Hot_21",
+    "0xa180fe01b906a1be37be6c534a3300785b20d947": "Binance_Hot_22",
+    # Gate.io
+    "0x0d0707963952f2fba59dd06f2b425ace40b492fe": "Gate_Hot_1",
+    "0x1c4b70a3968436b9a0a9cf5205c787eb81bb558c": "Gate_Hot_2",
+    "0xd793281182a0e3e023116004778f45c29fc14f19": "Gate_Hot_3",
+    # Bitget
+    "0x97b9d2102a9a65a26e1ee82d59e42d1b73b68689": "Bitget_Hot_1",
+    "0x5bdf85216ec1e38d6458c870992a69e38e03f7ef": "Bitget_Hot_2",
+    "0x1ab4973a48dc892cd9971ece8e01dcc7688f8f23": "Bitget_Hot_3",
+    "0x0639556f03714a74a5feeaf5736a4a64ff70d206": "Bitget_Hot_4",
+    # MEXC
+    "0x75e89d5979e4f6fba9f97c104c2f0afb3f1dcb88": "MEXC_Hot_1",
+    "0x3cc936b795a188f0e246cbb2d74c5bd190aecf18": "MEXC_Hot_2",
+    "0x4982085c9e2f89f2ecb8131eca71afad896e89cb": "MEXC_Hot_3",
+    # Bybit
+    "0xf89d7b9c864f589bbf53a82105107622b35eaa40": "Bybit_Hot_1",
+    "0x1db92e2eebc8e0c075a02bea49a2935bcd2dfcf4": "Bybit_Hot_2",
+    "0xa7efae728d2936e78bda97dc267687568dd593f3": "Bybit_Hot_3",
+    # OKX
+    "0x6cc5f688a315f3dc28a7781717a9a798a59fda7b": "OKX_Hot_1",
+    "0x236f9f97e0e62388479bf9e5ba4889e46b0273c3": "OKX_Hot_2",
+    "0x98ec059dc3adfbdd63429454aeb0c990fba4a128": "OKX_Hot_3",
+    "0xa7eec00a08415a0c3f34848c196e52b17f4830b6": "OKX_Hot_4",
+    # KuCoin
+    "0xd6216fc19db775df9774a6e33526131da7d19a2c": "KuCoin_Hot_1",
+    "0xf16e9b0d03470827a95cdfd0cb8a8a3b46969b91": "KuCoin_Hot_2",
+    "0xeb2629a2734e272bcc07bda959863f316f4bd4cf": "KuCoin_Hot_3",
+    "0x1692e170361cefd1eb7240ec13d048fd9af6d667": "KuCoin_Hot_4",
+    # HTX
+    "0xab5c66752a9e8167967685f1450532fb96d5d24f": "HTX_Hot_1",
+    "0x6748f50f686bfbca6fe8ad62b22228b87f31ff2b": "HTX_Hot_2",
 }
 
-_CEX_NAME_KEYWORDS = ("binance", "okx", "bybit", "gate", "bitget", "kucoin", "mexc", "htx", "coinbase")
+DEFAULT_DEX_POOL_ADDRESSES: set[str] = {
+    "0x10ed43c718714eb63d5aa57b78b54704e256024e",  # PancakeSwap v2 router
+    "0x13f4ea83d0bd40e75c8222255bc855a974568dd4",  # PancakeSwap v3 router
+    "0x1b81d678ffb9c0263b24a97847620c99d213eb14",  # PancakeSwap v3 swap router
+    "0x1111111254eeb25477b68fb85ed929f73a960582",  # 1inch v5 router
+    "0x111111125421ca6dc452d289314280a0f8842a65",  # 1inch v6 router
+    "0xb300000b72deaeb607a12d5f54773d1c19c7028d",  # BSC DEX aggregator
+    "0x6131b5fae19ea4f9d964eac0408e4408b66337b5",  # KyberSwap router
+    "0xb971ef87ede563556b2ed4b1c0b0019111dd85d2",  # Uniswap v3 BSC router
+}
+
+_DEAD_ADDRESSES: set[str] = {
+    "0x0000000000000000000000000000000000000000",
+    "0x000000000000000000000000000000000000dead",
+    "0x0000000000000000000000000000000000000001",
+}
+
+_CEX_NAME_KEYWORDS = (
+    "binance", "okx", "bybit", "gate", "bitget", "kucoin", "mexc", "htx",
+    "coinbase", "upbit", "bithumb", "crypto.com", "kraken", "bingx", "bitmart",
+)
+_DEX_NAME_KEYWORDS = (
+    "pancake", "uniswap", "sushiswap", "biswap", "thena", "pool", "pair",
+    "lp ", " lp", "router", "ston.fi", "dedust", "amm", "swap", "liquidity",
+)
 
 
 @dataclass(slots=True)
@@ -82,12 +153,45 @@ class OnChainTransfer:
         return asdict(self)
 
 
+@dataclass(slots=True)
+class _LedgerRecord:
+    """Timestamped transfer stored in the rolling 24h ledger with observation price."""
+
+    tx: OnChainTransfer
+    seen_price: float
+    is_warmup: bool = False
+
+
+@dataclass(slots=True)
+class HolderDiscoveryResult:
+    """Auto-discovered watched holders alongside identified CEX and DEX pool addresses."""
+
+    watched_holders: list[str]
+    cex_addresses: set[str]
+    dex_pool_addresses: set[str]
+
+
 class OnChainClient(ABC):
     """Abstract client for fetching top holders and recent token transfers."""
 
     @abstractmethod
     def discover_top_holders(self, chain: str, contract: str, *, limit: int = 8) -> list[str]:
         """Return top holder addresses for a token contract."""
+
+    def discover_address_labels(
+        self,
+        chain: str,
+        contract: str,
+        *,
+        limit: int = 10,
+    ) -> HolderDiscoveryResult:
+        """Return watched holders plus auto-tagged CEX and DEX pool addresses."""
+        holders = self.discover_top_holders(chain, contract, limit=limit)
+        return HolderDiscoveryResult(
+            watched_holders=holders,
+            cex_addresses=set(),
+            dex_pool_addresses=set(),
+        )
 
     @abstractmethod
     def fetch_recent_transfers(
@@ -96,7 +200,7 @@ class OnChainClient(ABC):
         contract: str,
         watched_addresses: Sequence[str],
         *,
-        limit_per_address: int = 15,
+        limit_per_address: int = 30,
     ) -> list[OnChainTransfer]:
         """Return recent transfers involving ``watched_addresses``."""
 
@@ -109,7 +213,7 @@ class LiveOnChainClient(OnChainClient):
         self.timeout_seconds = timeout_seconds
 
     def _get_json(self, url: str) -> Any:
-        req = urllib.request.Request(url, headers={"User-Agent": "altcoin-monitor-onchain/0.1"})
+        req = urllib.request.Request(url, headers={"User-Agent": "altcoin-monitor-onchain/0.2"})
         with urllib.request.urlopen(req, timeout=self.timeout_seconds) as resp:
             return json.loads(resp.read().decode("utf-8"))
 
@@ -117,39 +221,82 @@ class LiveOnChainClient(OnChainClient):
         req = urllib.request.Request(
             url,
             data=json.dumps(payload).encode("utf-8"),
-            headers={"Content-Type": "application/json", "User-Agent": "altcoin-monitor-onchain/0.1"},
+            headers={"Content-Type": "application/json", "User-Agent": "altcoin-monitor-onchain/0.2"},
             method="POST",
         )
         with urllib.request.urlopen(req, timeout=self.timeout_seconds) as resp:
             return json.loads(resp.read().decode("utf-8"))
 
-    def discover_top_holders(self, chain: str, contract: str, *, limit: int = 8) -> list[str]:
+    def discover_top_holders(self, chain: str, contract: str, *, limit: int = 10) -> list[str]:
+        return self.discover_address_labels(chain, contract, limit=limit).watched_holders
+
+    def discover_address_labels(
+        self,
+        chain: str,
+        contract: str,
+        *,
+        limit: int = 10,
+    ) -> HolderDiscoveryResult:
         c = chain.strip().lower()
+        cex_addrs: set[str] = set()
+        dex_addrs: set[str] = set()
+        watched: list[str] = []
+
         if c == "ton":
             try:
-                data = self._get_json(f"https://tonapi.io/v2/jettons/{contract}/holders?limit={limit}")
-                out: list[str] = []
-                for item in data.get("addresses", [])[:limit]:
-                    owner = item.get("owner", {}).get("address")
-                    if owner:
-                        out.append(str(owner))
-                return out
+                data = self._get_json(
+                    f"https://tonapi.io/v2/jettons/{contract}/holders?limit={max(limit + 6, 16)}"
+                )
+                for item in data.get("addresses", []):
+                    owner = item.get("owner") or {}
+                    addr = str(owner.get("address") or "")
+                    name = str(owner.get("name") or "").lower()
+                    if not addr:
+                        continue
+                    if any(k in name for k in _DEX_NAME_KEYWORDS):
+                        dex_addrs.add(addr.lower())
+                        continue
+                    if any(k in name for k in _CEX_NAME_KEYWORDS):
+                        cex_addrs.add(addr.lower())
+                    if len(watched) < limit:
+                        watched.append(addr)
             except Exception as exc:
-                logger.debug("TON top-holder discovery failed for %s: %s", contract, exc)
-                return []
+                logger.debug("TON holder discovery failed for %s: %s", contract, exc)
+            return HolderDiscoveryResult(watched, cex_addrs, dex_addrs)
 
         chain_id = _GOPLUS_CHAIN_IDS.get(c)
         if not chain_id:
-            return []
+            return HolderDiscoveryResult([], cex_addrs, dex_addrs)
+
         try:
             url = f"https://api.gopluslabs.io/api/v1/token_security/{chain_id}?contract_addresses={contract}"
             data = self._get_json(url)
             info = data.get("result", {}).get(contract.lower(), {})
-            holders = info.get("holders", [])
-            return [str(h["address"]).lower() for h in holders[:limit] if h.get("address")]
+
+            # 1) Auto-register DEX liquidity pool addresses reported by GoPlus
+            for dex_entry in info.get("dex", []) or []:
+                pair_addr = str(dex_entry.get("pair") or "").lower()
+                if pair_addr:
+                    dex_addrs.add(pair_addr)
+
+            # 2) Classify top holders into CEX / DEX pool / watched whales
+            for h in info.get("holders", []) or []:
+                addr = str(h.get("address") or "").lower()
+                tag = str(h.get("tag") or "").lower()
+                if not addr or addr in _DEAD_ADDRESSES:
+                    continue
+                if addr in dex_addrs or any(k in tag for k in _DEX_NAME_KEYWORDS):
+                    dex_addrs.add(addr)
+                    continue
+                if addr in DEFAULT_EXCHANGE_ADDRESSES or any(k in tag for k in _CEX_NAME_KEYWORDS):
+                    cex_addrs.add(addr)
+                    continue
+                if len(watched) < limit:
+                    watched.append(addr)
         except Exception as exc:
-            logger.debug("GoPlus top-holder discovery failed for %s (%s): %s", contract, c, exc)
-            return []
+            logger.debug("GoPlus holder discovery failed for %s (%s): %s", contract, c, exc)
+
+        return HolderDiscoveryResult(watched, cex_addrs, dex_addrs)
 
     def _fetch_evm_transfers(
         self,
@@ -166,55 +313,78 @@ class LiveOnChainClient(OnChainClient):
         endpoint = f"https://{host}/v2/{self.alchemy_api_key}"
 
         dedup: dict[str, OnChainTransfer] = {}
+
+        def _ingest_transfers(res: dict[str, Any]) -> None:
+            for tx in res.get("result", {}).get("transfers", []):
+                val = tx.get("value")
+                ts_iso = tx.get("metadata", {}).get("blockTimestamp")
+                if val is None or not ts_iso:
+                    continue
+                try:
+                    ts_sec = datetime.fromisoformat(ts_iso.replace("Z", "+00:00")).timestamp()
+                    amt = float(val)
+                except (TypeError, ValueError):
+                    continue
+                frm = str(tx.get("from") or "").lower()
+                to = str(tx.get("to") or "").lower()
+                tx_hash = str(tx.get("uniqueId") or tx.get("hash") or f"{frm}:{to}:{ts_sec}")
+                dedup[tx_hash] = OnChainTransfer(
+                    tx_id=tx_hash,
+                    timestamp_sec=ts_sec,
+                    from_addr=frm,
+                    to_addr=to,
+                    amount_tokens=amt,
+                )
+
+        # 1) Contract-wide sweep + 2) Targeted per-holder history fetched concurrently (6 workers)
+        # so 10-holder EVM polls finish in ~2-3s instead of ~35s sequentially.
+        max_cnt_hex = hex(max(1, min(60, limit_per_address)))
+        queries: list[dict[str, Any]] = [
+            {
+                "fromBlock": "0x0",
+                "toBlock": "latest",
+                "contractAddresses": [contract],
+                "category": ["erc20"],
+                "withMetadata": True,
+                "maxCount": "0x64",
+                "order": "desc",
+            }
+        ]
         for addr in watched_addresses:
             for direction_key in ("fromAddress", "toAddress"):
-                payload = {
-                    "jsonrpc": "2.0",
-                    "id": 1,
-                    "method": "alchemy_getAssetTransfers",
-                    "params": [
-                        {
-                            "fromBlock": "0x0",
-                            "toBlock": "latest",
-                            "contractAddresses": [contract],
-                            direction_key: addr,
-                            "category": ["erc20"],
-                            "withMetadata": True,
-                            "maxCount": hex(max(1, min(50, limit_per_address))),
-                            "order": "desc",
-                        }
-                    ],
-                }
-                try:
-                    res = self._post_json(endpoint, payload)
-                except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as exc:
-                    logger.debug("Alchemy transfer query failed (%s %s): %s", chain, addr[:10], exc)
-                    continue
-                if "error" in res:
-                    logger.debug("Alchemy RPC error (%s): %s", chain, res["error"])
-                    continue
+                queries.append(
+                    {
+                        "fromBlock": "0x0",
+                        "toBlock": "latest",
+                        "contractAddresses": [contract],
+                        direction_key: addr,
+                        "category": ["erc20"],
+                        "withMetadata": True,
+                        "maxCount": max_cnt_hex,
+                        "order": "desc",
+                    }
+                )
 
-                for tx in res.get("result", {}).get("transfers", []):
-                    val = tx.get("value")
-                    ts_iso = tx.get("metadata", {}).get("blockTimestamp")
-                    if val is None or not ts_iso:
-                        continue
-                    try:
-                        ts_sec = datetime.fromisoformat(ts_iso.replace("Z", "+00:00")).timestamp()
-                        amt = float(val)
-                    except (TypeError, ValueError):
-                        continue
-                    frm = str(tx.get("from") or "").lower()
-                    to = str(tx.get("to") or "").lower()
-                    tx_hash = str(tx.get("uniqueId") or tx.get("hash") or f"{frm}:{to}:{ts_sec}")
-                    dedup[tx_hash] = OnChainTransfer(
-                        tx_id=tx_hash,
-                        timestamp_sec=ts_sec,
-                        from_addr=frm,
-                        to_addr=to,
-                        amount_tokens=amt,
-                    )
-                time.sleep(0.08)
+        def _run_rpc(param_obj: dict[str, Any]) -> dict[str, Any] | None:
+            try:
+                res = self._post_json(
+                    endpoint,
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "alchemy_getAssetTransfers",
+                        "params": [param_obj],
+                    },
+                )
+                return None if "error" in res else res
+            except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as exc:
+                logger.debug("Alchemy transfer query failed (%s): %s", chain, exc)
+                return None
+
+        with ThreadPoolExecutor(max_workers=min(6, len(queries))) as pool:
+            for res in pool.map(_run_rpc, queries):
+                if res is not None:
+                    _ingest_transfers(res)
         return list(dedup.values())
 
     def _fetch_ton_transfers(
@@ -224,15 +394,23 @@ class LiveOnChainClient(OnChainClient):
         limit_per_address: int,
     ) -> list[OnChainTransfer]:
         dedup: dict[str, OnChainTransfer] = {}
-        for addr in watched_addresses:
-            url = (
-                f"https://tonapi.io/v2/accounts/{addr}/jettons/{contract}/history"
-                f"?limit={max(1, min(30, limit_per_address))}"
-            )
+        lim = max(1, min(35, limit_per_address))
+
+        def _fetch_one_ton(addr: str) -> dict[str, Any] | None:
+            url = f"https://tonapi.io/v2/accounts/{addr}/jettons/{contract}/history?limit={lim}"
             try:
-                data = self._get_json(url)
+                return self._get_json(url)
             except Exception as exc:
                 logger.debug("TON transfer query failed (%s): %s", addr[:14], exc)
+                return None
+
+        if not watched_addresses:
+            return []
+        with ThreadPoolExecutor(max_workers=min(4, len(watched_addresses))) as pool:
+            results = list(pool.map(_fetch_one_ton, watched_addresses))
+
+        for data in results:
+            if not isinstance(data, dict):
                 continue
 
             for ev in data.get("events", []):
@@ -261,7 +439,7 @@ class LiveOnChainClient(OnChainClient):
                         from_label=str(sender.get("name") or ""),
                         to_label=str(recipient.get("name") or ""),
                     )
-            time.sleep(0.35)
+            time.sleep(0.30)
         return list(dedup.values())
 
     def fetch_recent_transfers(
@@ -270,7 +448,7 @@ class LiveOnChainClient(OnChainClient):
         contract: str,
         watched_addresses: Sequence[str],
         *,
-        limit_per_address: int = 15,
+        limit_per_address: int = 30,
     ) -> list[OnChainTransfer]:
         c = chain.strip().lower()
         if c == "ton":
@@ -286,8 +464,197 @@ def _is_exchange(addr: str, label: str, extra_cex: set[str]) -> bool:
     return any(kw in low_lbl for kw in _CEX_NAME_KEYWORDS)
 
 
+def _is_dex_pool(addr: str, label: str, extra_dex: set[str]) -> bool:
+    low_addr = addr.lower()
+    if low_addr in DEFAULT_DEX_POOL_ADDRESSES or low_addr in extra_dex:
+        return True
+    low_lbl = label.lower()
+    return any(kw in low_lbl for kw in _DEX_NAME_KEYWORDS)
+
+
+def _summarize_window(
+    records: Sequence[_LedgerRecord],
+    *,
+    cutoff_sec: float,
+    price_now: float,
+    total_supply: float,
+    watched_core: set[str],
+    cex_set: set[str],
+    dex_set: set[str],
+    large_pct_floor: float,
+    large_usd_floor: float,
+    exclude_warmup: bool = False,
+) -> dict[str, Any]:
+    """Classify transfers in ``[cutoff_sec, now]`` into 4 non-overlapping buckets."""
+    realized_tokens = 0.0
+    realized_txs = 0
+    realized_senders: set[str] = set()
+
+    cex_inflow_tokens = 0.0
+    dex_sell_tokens = 0.0
+
+    redist_tokens = 0.0
+    redist_txs = 0
+    redist_recips: set[str] = set()
+
+    ext_in_tokens = 0.0
+    ext_in_txs = 0
+    cex_outflow_tokens = 0.0
+
+    internal_tokens = 0.0
+    internal_txs = 0
+
+    fanout_recipients: dict[str, set[str]] = defaultdict(set)
+    fanout_tokens: dict[str, float] = defaultdict(float)
+
+    dist_px_num = 0.0
+    dist_px_den = 0.0
+
+    large_transfers: list[dict[str, Any]] = []
+
+    for rec in records:
+        if exclude_warmup and rec.is_warmup:
+            continue
+        tx = rec.tx
+        if tx.timestamp_sec < cutoff_sec or tx.amount_tokens <= 0:
+            continue
+
+        frm = tx.from_addr.lower()
+        to = tx.to_addr.lower()
+        if frm == to or frm in _DEAD_ADDRESSES or to in _DEAD_ADDRESSES:
+            continue
+
+        from_cex = _is_exchange(frm, tx.from_label, cex_set)
+        to_cex = _is_exchange(to, tx.to_label, cex_set)
+        from_dex = _is_dex_pool(frm, tx.from_label, dex_set)
+        to_dex = _is_dex_pool(to, tx.to_label, dex_set)
+        from_core = frm in watched_core
+        to_core = to in watched_core
+
+        eff_price = rec.seen_price if rec.seen_price > 0 else price_now
+        usd = tx.amount_tokens * price_now
+        pct = (tx.amount_tokens / total_supply * 100.0) if total_supply > 0 else 0.0
+
+        # Strictly mutually exclusive 4-bucket classification
+        direction = "other"
+        if from_core and to_core and not to_cex and not to_dex and not from_cex and not from_dex:
+            # Bucket 4: Internal wallet-to-wallet shuffle inside watched set (NEVER false-alarm!)
+            internal_tokens += tx.amount_tokens
+            internal_txs += 1
+            direction = "internal_shuffle"
+        elif (to_cex or to_dex) and not (from_cex or from_dex):
+            # Bucket 1: Realized outflow to CEX or DEX LP pool
+            realized_tokens += tx.amount_tokens
+            realized_txs += 1
+            realized_senders.add(frm)
+            if to_cex:
+                cex_inflow_tokens += tx.amount_tokens
+                direction = "to_cex"
+            else:
+                dex_sell_tokens += tx.amount_tokens
+                direction = "to_dex_pool"
+            if eff_price > 0:
+                dist_px_num += tx.amount_tokens * eff_price
+                dist_px_den += tx.amount_tokens
+        elif (from_cex and not to_cex) or (to_core and not from_core):
+            # Bucket 3: External inflow to watched holders or CEX withdrawal
+            ext_in_tokens += tx.amount_tokens
+            ext_in_txs += 1
+            if from_cex and not to_cex:
+                cex_outflow_tokens += tx.amount_tokens
+                direction = "from_cex"
+            else:
+                direction = "external_inflow"
+        elif not from_cex and not from_dex and not to_cex and not to_dex:
+            # Bucket 2: Redistribution / address rotation to external non-watched wallet
+            redist_tokens += tx.amount_tokens
+            redist_txs += 1
+            redist_recips.add(to)
+            fanout_recipients[frm].add(to)
+            fanout_tokens[frm] += tx.amount_tokens
+            direction = "redistribute_new_wallet"
+            if eff_price > 0:
+                dist_px_num += tx.amount_tokens * eff_price
+                dist_px_den += tx.amount_tokens
+
+        if direction != "internal_shuffle" and (pct >= large_pct_floor or usd >= large_usd_floor):
+            large_transfers.append(
+                {
+                    "tx_id": tx.tx_id,
+                    "timestamp": datetime.fromtimestamp(tx.timestamp_sec, tz=timezone.utc).isoformat(),
+                    "from": tx.from_label or tx.from_addr[:12],
+                    "to": tx.to_label or tx.to_addr[:12],
+                    "amount_tokens": round(tx.amount_tokens, 2),
+                    "supply_pct": round(pct, 3),
+                    "est_usd": round(usd, 2),
+                    "direction": direction,
+                }
+            )
+
+    max_split_sender = ""
+    max_split_count = 0
+    max_split_tokens = 0.0
+    for sender, recips in fanout_recipients.items():
+        if len(recips) > max_split_count:
+            max_split_count = len(recips)
+            max_split_sender = sender
+            max_split_tokens = fanout_tokens[sender]
+
+    dist_avg_price = (dist_px_num / dist_px_den) if dist_px_den > 0 else None
+    price_note = ""
+    if dist_avg_price and price_now > 0:
+        diff_pct = (dist_avg_price / price_now - 1.0) * 100.0
+        if diff_pct <= -3.0:
+            price_note = f"折价出货({diff_pct:+.1f}%)"
+        elif diff_pct <= -1.0:
+            price_note = f"略有折价({diff_pct:+.1f}%)"
+        elif diff_pct >= 1.5:
+            price_note = f"逢高溢价出({diff_pct:+.1f}%)"
+        else:
+            price_note = "按市价在出，未打折砸"
+
+    def _pct(tok: float) -> float:
+        return round((tok / total_supply * 100.0) if total_supply > 0 else 0.0, 3)
+
+    large_transfers.sort(key=lambda x: float(x.get("est_usd") or 0.0), reverse=True)
+    return {
+        "realized_tokens": round(realized_tokens, 2),
+        "realized_pct": _pct(realized_tokens),
+        "realized_usd": round(realized_tokens * price_now, 2),
+        "realized_tx_count": realized_txs,
+        "realized_sender_count": len(realized_senders),
+        "cex_inflow_tokens": round(cex_inflow_tokens, 2),
+        "cex_inflow_pct": _pct(cex_inflow_tokens),
+        "cex_inflow_usd": round(cex_inflow_tokens * price_now, 2),
+        "dex_sell_usd": round(dex_sell_tokens * price_now, 2),
+        "redistributed_tokens": round(redist_tokens, 2),
+        "redistributed_pct": _pct(redist_tokens),
+        "redistributed_usd": round(redist_tokens * price_now, 2),
+        "redistributed_tx_count": redist_txs,
+        "redistributed_recipient_count": len(redist_recips),
+        "external_inflow_tokens": round(ext_in_tokens, 2),
+        "external_inflow_pct": _pct(ext_in_tokens),
+        "external_inflow_usd": round(ext_in_tokens * price_now, 2),
+        "external_inflow_tx_count": ext_in_txs,
+        "cex_outflow_tokens": round(cex_outflow_tokens, 2),
+        "cex_outflow_pct": _pct(cex_outflow_tokens),
+        "cex_outflow_usd": round(cex_outflow_tokens * price_now, 2),
+        "internal_shuffle_tokens": round(internal_tokens, 2),
+        "internal_shuffle_usd": round(internal_tokens * price_now, 2),
+        "internal_shuffle_tx_count": internal_txs,
+        "max_split_sender": max_split_sender[:12] if max_split_sender else "",
+        "max_split_recipients": max_split_count,
+        "max_split_tokens": round(max_split_tokens, 2),
+        "max_split_pct": _pct(max_split_tokens),
+        "max_split_usd": round(max_split_tokens * price_now, 2),
+        "dist_avg_price": round(dist_avg_price, 8) if dist_avg_price else None,
+        "dist_price_note": price_note,
+        "large_transfers": large_transfers[:10],
+    }
+
+
 class OnChainSignalProvider(SignalProvider):
-    """Throttled Layer 1 SignalProvider tracking large holder & exchange transfers."""
+    """Throttled Layer 1 SignalProvider with rolling 1h + 24h bucketed ledger."""
 
     def __init__(
         self,
@@ -303,35 +670,187 @@ class OnChainSignalProvider(SignalProvider):
         )
         self._now_fn = now_fn
         self._last_poll_at: dict[str, float] = {}
-        self._holder_cache: dict[str, tuple[float, list[str]]] = {}
-        self._seen_txs: dict[str, set[str]] = {}
+        self._discovery_cache: dict[str, tuple[float, HolderDiscoveryResult]] = {}
+        self._ledger: dict[str, dict[str, _LedgerRecord]] = {}
+        self._last_summary: dict[str, dict[str, Any]] = {}
 
     @property
     def name(self) -> str:
         return "onchain_flow"
 
-    def _get_watched_addresses(self, symbol: str, onchain_meta: dict[str, Any], now: float) -> list[str]:
+    def get_cached_summary(self, symbol: str) -> dict[str, Any] | None:
+        """Return the latest 1h+24h summary for a symbol (used by Telegram /onchain)."""
+        return self._last_summary.get(symbol)
+
+    def _get_discovery(
+        self,
+        symbol: str,
+        onchain_meta: dict[str, Any],
+        now: float,
+    ) -> tuple[list[str], set[str], set[str]]:
         explicit = [str(a) for a in onchain_meta.get("watched_addresses", []) if str(a).strip()]
-        cached = self._holder_cache.get(symbol)
-        discovered: list[str] = []
+        cached = self._discovery_cache.get(symbol)
         if cached is not None and (now - cached[0]) < 6 * 3600:
-            discovered = cached[1]
+            disc = cached[1]
         else:
             chain = str(onchain_meta.get("chain", ""))
             contract = str(onchain_meta.get("contract", ""))
-            discovered = self.client.discover_top_holders(
-                chain, contract, limit=self.config.top_holders_limit
+            disc = self.client.discover_address_labels(
+                chain, contract, limit=max(self.config.top_holders_limit, 10)
             )
-            self._holder_cache[symbol] = (now, discovered)
+            self._discovery_cache[symbol] = (now, disc)
 
         merged: list[str] = []
         seen_lower: set[str] = set()
-        for addr in explicit + discovered:
+        for addr in explicit + disc.watched_holders:
             key = addr.lower()
             if key and key not in seen_lower:
                 seen_lower.add(key)
                 merged.append(addr)
-        return merged[: max(len(explicit), self.config.top_holders_limit)]
+
+        extra_cex = {str(a).lower() for a in onchain_meta.get("exchange_addresses", [])} | disc.cex_addresses
+        extra_dex = {str(a).lower() for a in onchain_meta.get("dex_pool_addresses", [])} | disc.dex_pool_addresses
+        limit = max(len(explicit), self.config.top_holders_limit)
+        return merged[:limit], extra_cex, extra_dex
+
+    def _build_payload(
+        self,
+        *,
+        chain: str,
+        symbol: str,
+        now: float,
+        price: float,
+        total_supply: float,
+        watched: Sequence[str],
+        cex_set: set[str],
+        dex_set: set[str],
+        new_tx_count: int,
+        is_fresh_poll: bool,
+    ) -> dict[str, Any]:
+        records = list(self._ledger.get(symbol, {}).values())
+        watched_core = {
+            a.lower() for a in watched
+            if a.lower() not in cex_set
+            and a.lower() not in DEFAULT_EXCHANGE_ADDRESSES
+            and a.lower() not in dex_set
+            and a.lower() not in DEFAULT_DEX_POOL_ADDRESSES
+        }
+
+        # Alert-eligible 1h rolling window (excludes stale pre-startup warmup txs)
+        win_1h_live = _summarize_window(
+            records,
+            cutoff_sec=now - max(self.config.lookback_minutes, 60) * 60,
+            price_now=price,
+            total_supply=total_supply,
+            watched_core=watched_core,
+            cex_set=cex_set,
+            dex_set=dex_set,
+            large_pct_floor=self.config.large_transfer_supply_pct,
+            large_usd_floor=self.config.large_transfer_usd_floor,
+            exclude_warmup=True,
+        )
+        # Complete 1h & 24h display/cumulative summaries (include warmup history for full context)
+        win_1h_all = _summarize_window(
+            records,
+            cutoff_sec=now - 3600,
+            price_now=price,
+            total_supply=total_supply,
+            watched_core=watched_core,
+            cex_set=cex_set,
+            dex_set=dex_set,
+            large_pct_floor=self.config.large_transfer_supply_pct,
+            large_usd_floor=self.config.large_transfer_usd_floor,
+            exclude_warmup=False,
+        )
+        win_24h = _summarize_window(
+            records,
+            cutoff_sec=now - 24 * 3600,
+            price_now=price,
+            total_supply=total_supply,
+            watched_core=watched_core,
+            cex_set=cex_set,
+            dex_set=dex_set,
+            large_pct_floor=self.config.large_transfer_supply_pct,
+            large_usd_floor=self.config.large_transfer_usd_floor,
+            exclude_warmup=False,
+        )
+        win_24h_live = _summarize_window(
+            records,
+            cutoff_sec=now - 24 * 3600,
+            price_now=price,
+            total_supply=total_supply,
+            watched_core=watched_core,
+            cex_set=cex_set,
+            dex_set=dex_set,
+            large_pct_floor=self.config.large_transfer_supply_pct,
+            large_usd_floor=self.config.large_transfer_usd_floor,
+            exclude_warmup=True,
+        )
+
+        # Plain-Chinese 1h status badge & takeaway
+        r1 = float(win_1h_all["realized_usd"])
+        d1 = float(win_1h_all["redistributed_usd"])
+        i1 = float(win_1h_all["external_inflow_usd"])
+        if r1 >= 20_000.0:
+            status_1h = "出货(已变现)"
+            note_1h = f"近1h进所/卖池 ${r1/1e3:.1f}K（真变现抛压）"
+        elif d1 >= 20_000.0:
+            status_1h = "换地址"
+            note_1h = f"近1h换地址 ${d1/1e3:.1f}K（转新钱包为主，尚未见进所/卖池）"
+        elif i1 >= 20_000.0:
+            status_1h = "吸筹"
+            note_1h = f"近1h外部来源流入 ${i1/1e3:.1f}K（疑似买入/提币）"
+        else:
+            status_1h = "平静"
+            note_1h = (
+                f"近1h无大额转账｜24h已变现 ${win_24h['realized_usd']/1e3:.1f}K · "
+                f"换地址 ${win_24h['redistributed_usd']/1e3:.1f}K"
+            )
+
+        # Preserve all top-level backward-compatible keys (populated from live 1h window!)
+        payload: dict[str, Any] = {
+            "chain": chain,
+            "updated_at": now,
+            "is_fresh_poll": is_fresh_poll,
+            "new_tx_count": new_tx_count,
+            "watched_count": len(watched),
+            "status_1h": status_1h,
+            "note_1h": note_1h,
+            # Realized (CEX + DEX LP) — backwards compatible keys + new realized_* keys
+            "realized_1h_usd": win_1h_live["realized_usd"],
+            "realized_1h_pct": win_1h_live["realized_pct"],
+            "cex_inflow_tokens": win_1h_live["realized_tokens"],
+            "cex_inflow_pct": win_1h_live["realized_pct"],
+            "cex_inflow_usd": win_1h_live["realized_usd"],
+            "dex_sell_1h_usd": win_1h_live["dex_sell_usd"],
+            # Redistributed (wallet rotation, NOT yet cashed out)
+            "redistributed_1h_usd": win_1h_live["redistributed_usd"],
+            "redistributed_1h_pct": win_1h_live["redistributed_pct"],
+            "redistributed_1h_txs": win_1h_live["redistributed_tx_count"],
+            "redistributed_1h_recipients": win_1h_live["redistributed_recipient_count"],
+            # External inflow / CEX withdrawal
+            "external_inflow_1h_usd": win_1h_live["external_inflow_usd"],
+            "cex_outflow_tokens": win_1h_live["cex_outflow_tokens"],
+            "cex_outflow_pct": win_1h_live["cex_outflow_pct"],
+            "cex_outflow_usd": win_1h_live["cex_outflow_usd"],
+            # Internal shuffle (strictly isolated)
+            "internal_shuffle_1h_usd": win_1h_live["internal_shuffle_usd"],
+            # Fan-out split
+            "max_split_sender": win_1h_live["max_split_sender"],
+            "max_split_recipients": win_1h_live["max_split_recipients"],
+            "max_split_tokens": win_1h_live["max_split_tokens"],
+            "max_split_pct": win_1h_live["max_split_pct"],
+            "max_split_usd": win_1h_live["max_split_usd"],
+            "large_transfers": win_1h_live["large_transfers"],
+            # Rolling 24h cumulative (ant-moving protection + dashboard display)
+            "realized_24h_live_usd": win_24h_live["realized_usd"],
+            "realized_24h_live_pct": win_24h_live["realized_pct"],
+            "redistributed_24h_live_usd": win_24h_live["redistributed_usd"],
+            "external_inflow_24h_live_usd": win_24h_live["external_inflow_usd"],
+            "window_1h": win_1h_all,
+            "window_24h": win_24h,
+        }
+        return payload
 
     def collect(
         self,
@@ -352,12 +871,22 @@ class OnChainSignalProvider(SignalProvider):
             return {}
 
         now = self._now_fn()
+        price = snapshot.price if snapshot.price > 0 else 0.0
         last_poll = self._last_poll_at.get(coin.symbol)
-        if last_poll is not None and (now - last_poll) < self.config.poll_interval_seconds:
-            return {}
-        self._last_poll_at[coin.symbol] = now
 
-        watched = self._get_watched_addresses(coin.symbol, onchain_meta, now)
+        # Between 5m polls: return the cached rolling summary (if post-warmup) so RiskScorer
+        # and cards never go blind for 4 out of every 5 minutes.
+        if last_poll is not None and (now - last_poll) < self.config.poll_interval_seconds:
+            cached_summary = self._last_summary.get(coin.symbol)
+            if cached_summary and cached_summary.get("_post_warmup"):
+                out = dict(cached_summary)
+                out["is_fresh_poll"] = False
+                out["new_tx_count"] = 0
+                return out
+            return {}
+
+        self._last_poll_at[coin.symbol] = now
+        watched, cex_set, dex_set = self._get_discovery(coin.symbol, onchain_meta, now)
         if not watched:
             return {}
 
@@ -365,126 +894,106 @@ class OnChainSignalProvider(SignalProvider):
             chain,
             contract,
             watched,
-            limit_per_address=15,
+            limit_per_address=30,
         )
 
-        # Warmup on first observation for a coin: record existing tx IDs without triggering
-        # stale historical transfers on process startup.
-        if coin.symbol not in self._seen_txs:
-            self._seen_txs[coin.symbol] = {tx.tx_id for tx in transfers}
+        cutoff_24h = now - 24 * 3600
+
+        # Warmup on first observation: seed rolling 24h ledger silently without firing stale startup alerts
+        if coin.symbol not in self._ledger:
+            ledger: dict[str, _LedgerRecord] = {}
+            for tx in transfers:
+                if tx.timestamp_sec >= cutoff_24h:
+                    ledger[tx.tx_id] = _LedgerRecord(tx=tx, seen_price=price, is_warmup=True)
+            self._ledger[coin.symbol] = ledger
+            summary = self._build_payload(
+                chain=chain,
+                symbol=coin.symbol,
+                now=now,
+                price=price,
+                total_supply=total_supply,
+                watched=watched,
+                cex_set=cex_set,
+                dex_set=dex_set,
+                new_tx_count=0,
+                is_fresh_poll=False,
+            )
+            summary["_post_warmup"] = False
+            self._last_summary[coin.symbol] = summary
+            # Stagger each coin's post-warmup refresh across deterministic 60s buckets
+            # so all watchlist coins do not hit EVM/TON RPCs in the exact same cycle.
+            if self.config.poll_interval_seconds >= 120:
+                slots = max(2, min(5, int(self.config.poll_interval_seconds // 60)))
+                step = self.config.poll_interval_seconds / float(slots)
+                slot_idx = zlib.crc32(coin.symbol.upper().encode("utf-8")) % slots
+                self._last_poll_at[coin.symbol] = now - (slot_idx * step)
             logger.info(
-                "OnChain warmup %s (%s): watching %d address(es), seeded %d historical tx(s)",
+                "OnChain warmup %s (%s): watching %d address(es) (cex=%d, dex=%d), seeded %d 24h tx(s)",
                 coin.symbol,
                 chain,
                 len(watched),
-                len(transfers),
+                len(cex_set),
+                len(dex_set),
+                len(ledger),
             )
             return {}
 
-        seen = self._seen_txs[coin.symbol]
-        cutoff = now - self.config.lookback_minutes * 60
-        new_transfers: list[OnChainTransfer] = []
+        ledger = self._ledger[coin.symbol]
+        new_count = 0
         for tx in transfers:
-            if tx.tx_id in seen:
-                continue
-            seen.add(tx.tx_id)
-            if tx.timestamp_sec >= cutoff:
-                new_transfers.append(tx)
+            if tx.tx_id not in ledger and tx.timestamp_sec >= cutoff_24h:
+                ledger[tx.tx_id] = _LedgerRecord(tx=tx, seen_price=price, is_warmup=False)
+                new_count += 1
 
-        # Keep memory bounded
-        if len(seen) > 2000:
-            self._seen_txs[coin.symbol] = set(list(seen)[-1000:])
+        # Prune entries strictly older than 24h (never drops recent entries arbitrarily)
+        stale_ids = [tid for tid, rec in ledger.items() if rec.tx.timestamp_sec < cutoff_24h]
+        for tid in stale_ids:
+            del ledger[tid]
 
-        if not new_transfers:
-            return {}
-
-        extra_cex = {str(a).lower() for a in onchain_meta.get("exchange_addresses", [])}
-        price = snapshot.price if snapshot.price > 0 else 0.0
-
-        cex_inflow_tokens = 0.0
-        cex_outflow_tokens = 0.0
-        large_transfers: list[dict[str, Any]] = []
-        fanout_recipients: dict[str, set[str]] = defaultdict(set)
-        fanout_tokens: dict[str, float] = defaultdict(float)
-
-        for tx in new_transfers:
-            pct = (tx.amount_tokens / total_supply * 100.0) if total_supply > 0 else 0.0
-            usd = tx.amount_tokens * price
-            from_cex = _is_exchange(tx.from_addr, tx.from_label, extra_cex)
-            to_cex = _is_exchange(tx.to_addr, tx.to_label, extra_cex)
-
-            if to_cex and not from_cex:
-                cex_inflow_tokens += tx.amount_tokens
-            elif from_cex and not to_cex:
-                cex_outflow_tokens += tx.amount_tokens
-
-            if not from_cex:
-                fanout_recipients[tx.from_addr.lower()].add(tx.to_addr.lower())
-                fanout_tokens[tx.from_addr.lower()] += tx.amount_tokens
-
-            if (
-                pct >= self.config.large_transfer_supply_pct
-                or usd >= self.config.large_transfer_usd_floor
-            ):
-                large_transfers.append(
-                    {
-                        "tx_id": tx.tx_id,
-                        "timestamp": datetime.fromtimestamp(
-                            tx.timestamp_sec, tz=timezone.utc
-                        ).isoformat(),
-                        "from": tx.from_label or tx.from_addr[:12],
-                        "to": tx.to_label or tx.to_addr[:12],
-                        "amount_tokens": round(tx.amount_tokens, 2),
-                        "supply_pct": round(pct, 3),
-                        "est_usd": round(usd, 2),
-                        "direction": (
-                            "to_cex" if (to_cex and not from_cex)
-                            else "from_cex" if (from_cex and not to_cex)
-                            else "wallet_to_wallet"
-                        ),
-                    }
-                )
-
-        max_split_sender = ""
-        max_split_count = 0
-        max_split_tokens = 0.0
-        for sender, recips in fanout_recipients.items():
-            if len(recips) > max_split_count:
-                max_split_count = len(recips)
-                max_split_sender = sender
-                max_split_tokens = fanout_tokens[sender]
-
-        cex_inflow_pct = (cex_inflow_tokens / total_supply * 100.0) if total_supply > 0 else 0.0
-        cex_outflow_pct = (cex_outflow_tokens / total_supply * 100.0) if total_supply > 0 else 0.0
-        split_pct = (max_split_tokens / total_supply * 100.0) if total_supply > 0 else 0.0
-
-        return {
-            "chain": chain,
-            "new_tx_count": len(new_transfers),
-            "cex_inflow_tokens": round(cex_inflow_tokens, 2),
-            "cex_inflow_pct": round(cex_inflow_pct, 3),
-            "cex_inflow_usd": round(cex_inflow_tokens * price, 2),
-            "cex_outflow_tokens": round(cex_outflow_tokens, 2),
-            "cex_outflow_pct": round(cex_outflow_pct, 3),
-            "cex_outflow_usd": round(cex_outflow_tokens * price, 2),
-            "max_split_sender": max_split_sender[:12] if max_split_sender else "",
-            "max_split_recipients": max_split_count,
-            "max_split_tokens": round(max_split_tokens, 2),
-            "max_split_pct": round(split_pct, 3),
-            "max_split_usd": round(max_split_tokens * price, 2),
-            "large_transfers": large_transfers[:10],
-        }
+        summary = self._build_payload(
+            chain=chain,
+            symbol=coin.symbol,
+            now=now,
+            price=price,
+            total_supply=total_supply,
+            watched=watched,
+            cex_set=cex_set,
+            dex_set=dex_set,
+            new_tx_count=new_count,
+            is_fresh_poll=True,
+        )
+        summary["_post_warmup"] = True
+        self._last_summary[coin.symbol] = summary
+        return summary
 
 
 class OnChainAnomalyRule(AnomalyRule):
-    """Detects significant on-chain CEX flows, fan-out splits, and large transfers."""
+    """Zero-miss on-chain detector covering 1h bursts AND 24h cumulative ant-moving flows.
+
+    Strictly ignores internal wallet-to-wallet shuffles inside the watched set,
+    distinguishes realized cash-outs (CEX/DEX) from un-realized wallet rotations,
+    and uses watermarked step thresholds so repeated drips cannot slip under the radar
+    without spamming every minute.
+    """
 
     def __init__(self, config: OnChainConfig) -> None:
         self.config = config
+        self._last_alerted_usd: dict[tuple[str, str], float] = {}
 
     @property
     def name(self) -> str:
         return "onchain_flow"
+
+    def _crossed_new_step(self, symbol: str, key: str, current_usd: float, step_usd: float) -> bool:
+        prev_usd = self._last_alerted_usd.get((symbol, key), 0.0)
+        # Reset watermark when rolling window cools back below half step
+        if current_usd < step_usd * 0.5:
+            self._last_alerted_usd[(symbol, key)] = 0.0
+            return False
+        if prev_usd == 0.0 or (current_usd - prev_usd) >= step_usd:
+            self._last_alerted_usd[(symbol, key)] = current_usd
+            return True
+        return False
 
     def evaluate(
         self,
@@ -496,52 +1005,77 @@ class OnChainAnomalyRule(AnomalyRule):
         sig = snapshot.extra_signals.get("onchain_flow")
         if not isinstance(sig, dict) or not sig:
             return None
+        # Only trigger new alerts on fresh polls that observed new txs (or legacy mock payloads)
+        if sig.get("is_fresh_poll") is False:
+            return None
+        if "new_tx_count" in sig and int(sig.get("new_tx_count") or 0) <= 0:
+            return None
 
         chain = str(sig.get("chain", "")).upper()
+        usd_floor = self.config.large_transfer_usd_floor
 
-        # Priority 1: Exchange deposit (potential sell pressure / distribution)
-        in_pct = float(sig.get("cex_inflow_pct") or 0.0)
-        in_usd = float(sig.get("cex_inflow_usd") or 0.0)
-        if in_pct >= self.config.cex_flow_supply_pct or in_usd >= self.config.large_transfer_usd_floor:
+        # Priority 1A: 1h Realized cash-out to CEX or DEX LP pool
+        in_pct = float(sig.get("realized_1h_pct", sig.get("cex_inflow_pct") or 0.0))
+        in_usd = float(sig.get("realized_1h_usd", sig.get("cex_inflow_usd") or 0.0))
+        if (in_pct >= self.config.cex_flow_supply_pct or in_usd >= usd_floor) and self._crossed_new_step(
+            coin.symbol, "realized_1h", in_usd, usd_floor
+        ):
+            dex_usd = float(sig.get("dex_sell_1h_usd") or 0.0)
+            venue = "交易所/卖池" if dex_usd > 0 else "交易所"
             return AnomalyHit(
                 rule_name="onchain_cex_inflow",
-                metric="onchain_cex_inflow_usd",
+                metric="onchain_realized_1h_usd",
                 current_value=round(in_usd, 2),
-                baseline_value=self.config.large_transfer_usd_floor,
+                baseline_value=usd_floor,
                 threshold=self.config.cex_flow_supply_pct,
                 severity="high",
                 description=(
-                    f"On-chain ({chain}): large deposit to exchange "
+                    f"On-chain ({chain}): realized outflow to {venue} "
                     f"({in_pct:.2f}% supply, ~${in_usd:,.0f})"
                 ),
-                metadata={"event_type": "cex_inflow", "chain": chain, "supply_pct": in_pct, "usd": in_usd},
+                metadata={
+                    "event_type": "realized_outflow",
+                    "chain": chain,
+                    "supply_pct": in_pct,
+                    "usd": in_usd,
+                    "dex_sell_usd": dex_usd,
+                },
             )
 
-        # Priority 2: Exchange withdrawal (potential accumulation)
-        out_pct = float(sig.get("cex_outflow_pct") or 0.0)
-        out_usd = float(sig.get("cex_outflow_usd") or 0.0)
-        if out_pct >= self.config.cex_flow_supply_pct or out_usd >= self.config.large_transfer_usd_floor:
+        # Priority 1B: 24h Cumulative ant-moving realized cash-out (e.g., many small CEX/DEX dumps)
+        r24_usd = float(sig.get("realized_24h_live_usd") or 0.0)
+        r24_pct = float(sig.get("realized_24h_live_pct") or 0.0)
+        r24_floor = max(usd_floor * 3.0, 150_000.0)
+        if (r24_usd >= r24_floor or r24_pct >= self.config.cex_flow_supply_pct * 2.5) and self._crossed_new_step(
+            coin.symbol, "realized_24h", r24_usd, r24_floor
+        ):
             return AnomalyHit(
-                rule_name="onchain_cex_outflow",
-                metric="onchain_cex_outflow_usd",
-                current_value=round(out_usd, 2),
-                baseline_value=self.config.large_transfer_usd_floor,
-                threshold=self.config.cex_flow_supply_pct,
+                rule_name="onchain_cex_inflow",
+                metric="onchain_realized_24h_usd",
+                current_value=round(r24_usd, 2),
+                baseline_value=r24_floor,
+                threshold=r24_floor,
                 severity="high",
                 description=(
-                    f"On-chain ({chain}): large withdrawal from exchange "
-                    f"({out_pct:.2f}% supply, ~${out_usd:,.0f})"
+                    f"On-chain ({chain}): 24h cumulative ant-moving outflow to CEX/DEX "
+                    f"({r24_pct:.2f}% supply, ~${r24_usd:,.0f})"
                 ),
-                metadata={"event_type": "cex_outflow", "chain": chain, "supply_pct": out_pct, "usd": out_usd},
+                metadata={
+                    "event_type": "realized_24h_cumulative",
+                    "chain": chain,
+                    "supply_pct": r24_pct,
+                    "usd": r24_usd,
+                },
             )
 
-        # Priority 3: 1-to-many fan-out split to multiple addresses
+        # Priority 2: 1-to-many fan-out split to multiple external wallets
         split_n = int(sig.get("max_split_recipients") or 0)
         split_pct = float(sig.get("max_split_pct") or 0.0)
         split_usd = float(sig.get("max_split_usd") or 0.0)
-        if split_n >= self.config.split_min_recipients and (
-            split_pct >= self.config.large_transfer_supply_pct
-            or split_usd >= self.config.large_transfer_usd_floor
+        if (
+            split_n >= self.config.split_min_recipients
+            and (split_pct >= self.config.large_transfer_supply_pct or split_usd >= usd_floor)
+            and self._crossed_new_step(coin.symbol, "split_1h", max(split_usd, usd_floor), usd_floor)
         ):
             return AnomalyHit(
                 rule_name="onchain_split",
@@ -551,8 +1085,8 @@ class OnChainAnomalyRule(AnomalyRule):
                 threshold=float(self.config.split_min_recipients),
                 severity="high",
                 description=(
-                    f"On-chain ({chain}): single wallet split tokens to {split_n} addresses "
-                    f"({split_pct:.2f}% supply, ~${split_usd:,.0f})"
+                    f"On-chain ({chain}): single wallet split tokens to {split_n} new addresses "
+                    f"({split_pct:.2f}% supply, ~${split_usd:,.0f}, not yet sent to CEX/DEX)"
                 ),
                 metadata={
                     "event_type": "fan_out_split",
@@ -563,32 +1097,90 @@ class OnChainAnomalyRule(AnomalyRule):
                 },
             )
 
-        # Priority 4: Large wallet-to-wallet transfer / unlock / consolidation
-        large = sig.get("large_transfers") or []
+        # Priority 3: Exchange withdrawal / external accumulation
+        out_pct = float(sig.get("cex_outflow_pct") or 0.0)
+        out_usd = float(sig.get("cex_outflow_usd") or 0.0)
+        if (out_pct >= self.config.cex_flow_supply_pct or out_usd >= usd_floor) and self._crossed_new_step(
+            coin.symbol, "cex_outflow_1h", out_usd, usd_floor
+        ):
+            return AnomalyHit(
+                rule_name="onchain_cex_outflow",
+                metric="onchain_cex_outflow_usd",
+                current_value=round(out_usd, 2),
+                baseline_value=usd_floor,
+                threshold=self.config.cex_flow_supply_pct,
+                severity="high",
+                description=(
+                    f"On-chain ({chain}): large withdrawal from exchange "
+                    f"({out_pct:.2f}% supply, ~${out_usd:,.0f})"
+                ),
+                metadata={"event_type": "cex_outflow", "chain": chain, "supply_pct": out_pct, "usd": out_usd},
+            )
+
+        # Priority 4: High-volume address rotation / redistribution (NOT yet sold on CEX/DEX)
+        red1_usd = float(sig.get("redistributed_1h_usd") or 0.0)
+        red24_usd = float(sig.get("redistributed_24h_live_usd") or 0.0)
+        red1_floor = max(usd_floor * 1.6, 80_000.0)
+        red24_floor = max(usd_floor * 4.0, 200_000.0)
+        if red1_usd >= red1_floor and self._crossed_new_step(coin.symbol, "redist_1h", red1_usd, red1_floor):
+            recips = int(sig.get("redistributed_1h_recipients") or 0)
+            return AnomalyHit(
+                rule_name="onchain_redistribute",
+                metric="onchain_redistributed_1h_usd",
+                current_value=round(red1_usd, 2),
+                baseline_value=red1_floor,
+                threshold=red1_floor,
+                severity="medium",
+                description=(
+                    f"On-chain ({chain}): holder rotated ~${red1_usd:,.0f} to {recips} external wallet(s) "
+                    "(not yet sent to CEX/DEX)"
+                ),
+                metadata={"event_type": "redistribute_1h", "chain": chain, "usd": red1_usd, "recipients": recips},
+            )
+        if red24_usd >= red24_floor and self._crossed_new_step(coin.symbol, "redist_24h", red24_usd, red24_floor):
+            return AnomalyHit(
+                rule_name="onchain_redistribute",
+                metric="onchain_redistributed_24h_usd",
+                current_value=round(red24_usd, 2),
+                baseline_value=red24_floor,
+                threshold=red24_floor,
+                severity="medium",
+                description=(
+                    f"On-chain ({chain}): 24h cumulative holder rotation ~${red24_usd:,.0f} to external wallets "
+                    "(not yet sent to CEX/DEX)"
+                ),
+                metadata={"event_type": "redistribute_24h", "chain": chain, "usd": red24_usd},
+            )
+
+        # Priority 5: Large single non-internal transfer (strictly excludes internal_shuffle)
+        large = [
+            item for item in (sig.get("large_transfers") or [])
+            if item.get("direction") != "internal_shuffle"
+        ]
         if large:
             top = max(large, key=lambda item: float(item.get("est_usd") or 0.0))
             pct = float(top.get("supply_pct") or 0.0)
             usd = float(top.get("est_usd") or 0.0)
-            return AnomalyHit(
-                rule_name="onchain_large_transfer",
-                metric="onchain_large_transfer_usd",
-                current_value=round(usd, 2),
-                baseline_value=self.config.large_transfer_usd_floor,
-                threshold=self.config.large_transfer_supply_pct,
-                severity="medium",
-                description=(
-                    f"On-chain ({chain}): large holder transfer "
-                    f"{top.get('from')} -> {top.get('to')} ({pct:.2f}% supply, ~${usd:,.0f})"
-                ),
-                metadata={
-                    "event_type": "large_transfer",
-                    "chain": chain,
-                    "supply_pct": pct,
-                    "usd": usd,
-                    "from": top.get("from"),
-                    "to": top.get("to"),
-                },
-            )
+            if self._crossed_new_step(coin.symbol, "large_1h", max(usd, usd_floor), usd_floor):
+                return AnomalyHit(
+                    rule_name="onchain_large_transfer",
+                    metric="onchain_large_transfer_usd",
+                    current_value=round(usd, 2),
+                    baseline_value=usd_floor,
+                    threshold=self.config.large_transfer_supply_pct,
+                    severity="medium",
+                    description=(
+                        f"On-chain ({chain}): large holder transfer "
+                        f"{top.get('from')} -> {top.get('to')} ({pct:.2f}% supply, ~${usd:,.0f})"
+                    ),
+                    metadata={
+                        "event_type": "large_transfer",
+                        "chain": chain,
+                        "supply_pct": pct,
+                        "usd": usd,
+                        "from": top.get("from"),
+                        "to": top.get("to"),
+                    },
+                )
 
         return None
-

@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import time
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -85,17 +86,27 @@ class Layer1Poller:
         )
         triggers: list[TriggerEvent] = []
 
-        for coin in coins:
+        def _fetch_coin(coin: CoinConfig) -> tuple[CoinConfig, Any | None]:
             try:
-                snapshot = self.market_client.fetch_snapshot(coin)
+                snap = self.market_client.fetch_snapshot(coin)
             except MarketDataError as exc:
                 logger.warning("Skipping %s (%s): %s", coin.symbol, coin.binance_symbol, exc)
-                continue
+                return coin, None
             except Exception:
                 logger.exception("Unexpected error fetching %s", coin.symbol)
-                continue
+                return coin, None
+            self._run_signal_providers(coin, snap)
+            return coin, snap
 
-            self._run_signal_providers(coin, snapshot)
+        if len(coins) > 1:
+            with ThreadPoolExecutor(max_workers=min(4, len(coins))) as pool:
+                fetched_pairs = list(pool.map(_fetch_coin, coins))
+        else:
+            fetched_pairs = [_fetch_coin(c) for c in coins]
+
+        for coin, snapshot in fetched_pairs:
+            if snapshot is None:
+                continue
 
             logger.info(
                 "L1 %s | price=%.6g | ivol=%s | oi=%.2f | ls=%s | top_ls=%s | taker=%s",

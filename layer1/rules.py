@@ -320,11 +320,16 @@ class SmartMoneyProxyRule(AnomalyRule):
                 )
 
         # Proxy 2: Aggressive taker buy/sell imbalance on meaningful USD volume (fresh crossing).
+        # Strictly requires non-null interval_volume >= min_interval_volume_usd AND either a
+        # real price move (>=0.4%) or heavy volume (>=2x floor) to avoid $0/tiny sideways noise.
         taker = snapshot.taker_buy_sell_ratio
         prev_taker = prev.taker_buy_sell_ratio
+        px_move_pct = abs(_pct_change(snapshot.price, prev.price) or 0.0)
+        ivol = snapshot.interval_volume
         has_sufficient_vol = (
-            snapshot.interval_volume is None
-            or snapshot.interval_volume >= thresholds.min_interval_volume_usd
+            ivol is not None
+            and ivol >= thresholds.min_interval_volume_usd
+            and (px_move_pct >= 0.4 or ivol >= thresholds.min_interval_volume_usd * 2.0)
         )
         if taker is not None and prev_taker is not None and has_sufficient_vol:
             if prev_taker < thresholds.taker_buy_sell_high <= taker:

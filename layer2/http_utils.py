@@ -125,6 +125,11 @@ def is_within_lookback(
     return cutoff <= dt <= ref + timedelta(minutes=5)
 
 
+_COMMON_ENGLISH_TICKERS = frozenset({
+    "NOT", "STAR", "ONE", "ALL", "FOR", "NOW", "RUN", "SUN", "WIN", "GAS", "KEY", "HOT", "TOP",
+})
+
+
 def symbol_matches_text(
     symbol: str,
     text: str,
@@ -132,11 +137,12 @@ def symbol_matches_text(
     binance_symbol: str = "",
     aliases: Sequence[str] = (),
 ) -> bool:
-    """Match a coin symbol in news/social text while avoiding noise for short/numeric tickers.
+    """Match a coin symbol in news/social text while avoiding noise for short/numeric/common-word tickers.
 
-    For very short or purely numeric tickers (such as ``4``), requires explicit
-    crypto-context markers like ``$4``, ``#4``, ``4USDT``, or ``4/USDT`` (or an
-    explicit alias) so ordinary numbers in prose do not false-match.
+    For very short, purely numeric, or common English-word tickers (such as ``4``,
+    ``NOT``, ``STAR``), requires explicit crypto-context markers like ``$NOT``,
+    ``#NOT``, ``NOTUSDT``, or ``NOT/USDT`` (or an explicit alias) so ordinary
+    English prose does not false-match.
     """
     if not text:
         return False
@@ -160,13 +166,17 @@ def symbol_matches_text(
         if re.search(pattern, upper_text):
             return True
 
-    # Short or numeric symbols need explicit crypto markers or aliases to avoid false positives.
-    if sym.isdigit() or len(sym) <= 2:
+    # Short, numeric, or common English-word symbols need explicit crypto markers or aliases.
+    is_non_ascii = not sym.isascii()
+    if not is_non_ascii and (sym.isdigit() or len(sym) <= 2 or sym in _COMMON_ENGLISH_TICKERS):
         crypto_phrase = rf"(?<![A-Z0-9]){escaped}\s+(TOKEN|COIN|PERP|FUTURES|MEME)(?![A-Z0-9])"
         if re.search(crypto_phrase, upper_text):
             return True
     else:
-        if re.search(rf"(?<![A-Z0-9]){escaped}(?![A-Z0-9])", upper_text):
+        if is_non_ascii:
+            if sym in upper_text:
+                return True
+        elif re.search(rf"(?<![A-Z0-9]){escaped}(?![A-Z0-9])", upper_text):
             return True
 
     for alias in aliases:

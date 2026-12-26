@@ -9,6 +9,7 @@ from collections.abc import Sequence
 from config.settings import Layer1Config
 from config.watchlist import CoinConfig
 from layer1.extensions import AnomalyRule
+from layer1.launch_scorer import LaunchScorer
 from layer1.risk_scorer import RiskScorer
 from layer1.rules import build_default_rules
 from utils.models import AnomalyHit, MarketSnapshot, TriggerEvent
@@ -25,13 +26,21 @@ class AnomalyDetector:
         *,
         rules: Sequence[AnomalyRule] | None = None,
         risk_scorer: RiskScorer | None = None,
+        launch_scorer: LaunchScorer | None = None,
     ) -> None:
         self.config = config
         self._rules: list[AnomalyRule] = (
             list(rules) if rules is not None else build_default_rules()
         )
         self.risk_scorer = risk_scorer or RiskScorer()
+        self.launch_scorer = launch_scorer or LaunchScorer()
         self._history: dict[str, deque[MarketSnapshot]] = {}
+        # Tracks last emitted pure-P1 state per symbol so an unchanged 1h rolling window
+        # (e.g. a single past on-chain transfer) does not re-broadcast every 15 minutes.
+        # symbol -> (score, frozenset(factor_codes), realized_1h_usd, timestamp_sec)
+        self._last_p1_state: dict[str, tuple[int, frozenset[str], float, float]] = {}
+        # Tracks last emitted launch stage per symbol: symbol -> (stage, score, timestamp_sec)
+        self._last_launch_state: dict[str, tuple[str, int, float]] = {}
 
     @property
     def rules(self) -> tuple[AnomalyRule, ...]:
@@ -67,23 +76,96 @@ class AnomalyDetector:
                 anomalies.append(hit)
 
         risk = self.risk_scorer.evaluate(snapshot, prior_snapshots, effective_thresholds)
-        if risk.tier in {"P0", "P1"}:
+        if risk.tier == "P0":
             anomalies.append(
                 AnomalyHit(
-                    rule_name="risk_critical" if risk.tier == "P0" else "risk_pivot_warning",
+                    rule_name="risk_critical",
                     metric="composite_risk_score",
                     current_value=float(risk.score),
                     baseline_value=0.0,
-                    threshold=float(
-                        self.risk_scorer.p0_score_threshold
-                        if risk.tier == "P0"
-                        else self.risk_scorer.p1_score_threshold
-                    ),
-                    severity="high" if risk.tier == "P0" else "medium",
-                    description=f"{risk.tier} risk score {risk.score}: {risk.summary_zh}",
+                    threshold=float(self.risk_scorer.p0_score_threshold),
+                    severity="high",
+                    description=f"P0 risk score {risk.score}: {risk.summary_zh}",
                     metadata=risk.to_dict(),
                 )
             )
+        elif risk.tier == "P1":
+            onchain_sig = snapshot.extra_signals.get("onchain_flow")
+            r1_usd = (
+                float(onchain_sig.get("realized_1h_usd", onchain_sig.get("cex_inflow_usd") or 0.0))
+                if isinstance(onchain_sig, dict)
+                else 0.0
+            )
+            curr_codes = frozenset(f.code for f in risk.factors)
+            now_s = snapshot.timestamp.timestamp()
+            prev_p1 = self._last_p1_state.get(coin.symbol)
+            is_fresh_p1 = (
+                bool(anomalies)
+                or prev_p1 is None
+                or (now_s - prev_p1[3]) >= 3600.0
+                or risk.score > prev_p1[0]
+                or bool(curr_codes - prev_p1[1])
+                or (r1_usd - prev_p1[2]) >= 50_000.0
+            )
+            if is_fresh_p1:
+                self._last_p1_state[coin.symbol] = (risk.score, curr_codes, r1_usd, now_s)
+                anomalies.append(
+                    AnomalyHit(
+                        rule_name="risk_pivot_warning",
+                        metric="composite_risk_score",
+                        current_value=float(risk.score),
+                        baseline_value=0.0,
+                        threshold=float(self.risk_scorer.p1_score_threshold),
+                        severity="medium",
+                        description=f"P1 risk score {risk.score}: {risk.summary_zh}",
+                        metadata=risk.to_dict(),
+                    )
+                )
+        else:
+            # Clear P1 dedup state once risk cools back to P2
+            self._last_p1_state.pop(coin.symbol, None)
+
+        risk_dict = risk.to_dict()
+        launch = self.launch_scorer.evaluate(
+            snapshot,
+            prior_snapshots,
+            risk_assessment=risk_dict,
+        )
+        launch_dict = launch.to_dict()
+        snapshot.extra_signals["launch_assessment"] = launch_dict
+
+        now_s = snapshot.timestamp.timestamp()
+        stage_rank = {"NONE": 0, "BASE_WATCH": 0, "PRE_LIFTOFF": 1, "IGNITION": 2}
+        if launch.should_alert and launch.stage in {"PRE_LIFTOFF", "IGNITION"}:
+            prev_l = self._last_launch_state.get(coin.symbol)
+            prev_rank = stage_rank.get(prev_l[0], 0) if prev_l else 0
+            curr_rank = stage_rank.get(launch.stage, 0)
+            is_fresh_launch = (
+                prev_l is None
+                or curr_rank > prev_rank
+                or (now_s - prev_l[2]) >= 4 * 3600.0
+                or (launch.confidence_pct >= prev_l[1] + 15 and (now_s - prev_l[2]) >= 1800.0)
+            )
+            if is_fresh_launch:
+                self._last_launch_state[coin.symbol] = (launch.stage, launch.confidence_pct, now_s)
+                if launch.stage == "IGNITION":
+                    r_name, r_thr = "launch_ignition", float(self.launch_scorer.ignition_confidence)
+                else:
+                    r_name, r_thr = "launch_pre_liftoff", float(self.launch_scorer.pre_liftoff_confidence)
+                anomalies.append(
+                    AnomalyHit(
+                        rule_name=r_name,
+                        metric="launch_confidence_pct",
+                        current_value=float(launch.confidence_pct),
+                        baseline_value=0.0,
+                        threshold=r_thr,
+                        severity="high",
+                        description=f"{launch.stage_label_zh}: {launch.summary_zh}",
+                        metadata=launch_dict,
+                    )
+                )
+        elif not launch.should_alert:
+            self._last_launch_state.pop(coin.symbol, None)
 
         history.append(snapshot)
 
@@ -146,19 +228,26 @@ class AnomalyDetector:
                 "flags": flags,
             }
 
+        effective_priority = risk.tier
+        if effective_priority == "P2" and launch.should_alert and any(
+            h.rule_name in {"launch_pre_liftoff", "launch_ignition"} for h in anomalies
+        ):
+            effective_priority = "P1"
+
         extra_context = {
             "tags": list(coin.tags),
             "custom_metadata": dict(coin.custom_metadata),
             "extra_signals": dict(snapshot.extra_signals),
             "metrics_delta": metrics_delta,
             "smart_money_diagnosis": sm_diag,
-            "risk_assessment": risk.to_dict(),
+            "risk_assessment": risk_dict,
+            "launch_assessment": launch_dict,
         }
         return TriggerEvent(
             symbol=coin.symbol,
             binance_symbol=coin.binance_symbol,
             snapshot=snapshot,
             anomalies=anomalies,
-            priority=risk.tier,
+            priority=effective_priority,
             extra_context=extra_context,
         )

@@ -6,8 +6,7 @@ import logging
 from typing import TYPE_CHECKING
 
 from layer2.extensions import ContextSource
-from layer2.news_source import CryptoNewsSource
-from layer2.social_sources import BinanceSquareSource, RedditSocialSource, XSocialSource
+from layer2.social_sources import BinanceSquareSource
 from utils.models import Layer2ContextItem, TriggerEvent, utc_now
 
 if TYPE_CHECKING:
@@ -67,25 +66,14 @@ def build_placeholder_sources() -> list[ContextSource]:
 
 
 def build_live_sources(config: Layer2Config) -> list[ContextSource]:
-    """Build live 2-hour news & social sources from ``Layer2Config``."""
+    """Build live 2-hour context sources from ``Layer2Config``.
+
+    Keeps Binance official announcements enabled to catch listings, leverage
+    tier changes, or delistings with minimal latency.
+    """
     return [
-        CryptoNewsSource(
-            rss_urls=config.news_rss_urls,
-            cryptopanic_token=config.cryptopanic_api_token,
-            timeout_seconds=config.source_timeout_seconds,
-        ),
-        RedditSocialSource(
-            subreddits=config.reddit_subreddits,
-            user_agent=config.reddit_user_agent,
-            timeout_seconds=config.source_timeout_seconds,
-        ),
         BinanceSquareSource(
             square_search_url=config.binance_square_search_url,
-            timeout_seconds=config.source_timeout_seconds,
-        ),
-        XSocialSource(
-            bearer_token=config.x_bearer_token,
-            rss_bridge_urls=config.x_rss_bridge_urls,
             timeout_seconds=config.source_timeout_seconds,
         ),
     ]

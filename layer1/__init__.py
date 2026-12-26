@@ -8,6 +8,7 @@ from layer1.binance_client import (
 )
 from layer1.detector import AnomalyDetector
 from layer1.extensions import AnomalyRule, Layer1HookRegistry, SignalProvider
+from layer1.launch_scorer import EntryPlan, LaunchAssessment, LaunchFactor, LaunchScorer
 from layer1.liquidation_stream import LiquidationStream, LiquidationSummary
 from layer1.poller import Layer1Poller
 from layer1.risk_scorer import RiskAssessment, RiskFactorHit, RiskScorer
@@ -24,6 +25,10 @@ __all__ = [
     "AnomalyDetector",
     "AnomalyRule",
     "BinanceFuturesClient",
+    "EntryPlan",
+    "LaunchAssessment",
+    "LaunchFactor",
+    "LaunchScorer",
     "Layer1HookRegistry",
     "Layer1Poller",
     "LongShortRatioRule",

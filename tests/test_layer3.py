@@ -11,7 +11,7 @@ from pathlib import Path
 from config.settings import Layer3Config
 from layer3.alert_manager import Layer3AlertManager
 from layer3.cooldown import CooldownManager
-from layer3.imessage import AlertChannel, DeliveryResult
+from layer3.channels import AlertChannel, DeliveryResult
 from utils.models import AnomalyHit, Layer2Judgment, MarketSnapshot, TriggerEvent, utc_now
 
 
