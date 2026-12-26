@@ -55,18 +55,33 @@ class CooldownManager:
         except OSError as exc:
             logger.warning("Could not save cooldown state to %s: %s", self.state_path, exc)
 
-    def remaining_seconds(self, symbol: str) -> float:
+    def remaining_seconds(
+        self,
+        symbol: str,
+        *,
+        cooldown_minutes: int | None = None,
+    ) -> float:
         """Return remaining cooldown seconds for ``symbol`` (0.0 if ready to alert)."""
         key = symbol.strip().upper()
         last = self._last_alert_at.get(key)
         if last is None:
             return 0.0
+        duration = (
+            timedelta(minutes=cooldown_minutes)
+            if cooldown_minutes is not None
+            else self.cooldown_duration
+        )
         elapsed = self._now_fn() - last
-        remaining = (self.cooldown_duration - elapsed).total_seconds()
+        remaining = (duration - elapsed).total_seconds()
         return max(0.0, remaining)
 
-    def is_in_cooldown(self, symbol: str) -> bool:
-        return self.remaining_seconds(symbol) > 0.0
+    def is_in_cooldown(
+        self,
+        symbol: str,
+        *,
+        cooldown_minutes: int | None = None,
+    ) -> bool:
+        return self.remaining_seconds(symbol, cooldown_minutes=cooldown_minutes) > 0.0
 
     def record_alert(self, symbol: str, *, timestamp: datetime | None = None) -> None:
         """Start/reset the cooldown window for ``symbol``."""

@@ -94,7 +94,11 @@ class TestLayer3(unittest.TestCase):
             log_path = Path(tmp) / "decisions.jsonl"
             channel = _RecordingChannel()
             manager = Layer3AlertManager(
-                Layer3Config(cooldown_minutes=30, decision_log_path=log_path),
+                Layer3Config(
+                    cooldown_minutes=30,
+                    decision_log_path=log_path,
+                    quiet_hours_enabled=False,
+                ),
                 cooldown_manager=CooldownManager(30),
                 channel=channel,
                 dry_run=False,
@@ -134,10 +138,15 @@ class TestLayer3(unittest.TestCase):
 
             cooldown = CooldownManager(30, state_path=state_path, now_fn=clock)
             manager = Layer3AlertManager(
-                Layer3Config(cooldown_minutes=30, decision_log_path=log_path),
+                Layer3Config(
+                    cooldown_minutes=30,
+                    decision_log_path=log_path,
+                    quiet_hours_enabled=False,
+                ),
                 cooldown_manager=cooldown,
                 channel=channel,
                 dry_run=False,
+                now_fn=clock,
             )
 
             # 1st alert for LAB -> sent
@@ -165,6 +174,87 @@ class TestLayer3(unittest.TestCase):
             self.assertFalse(reloaded.is_in_cooldown("LAB"))
             e3 = _event("LAB")
             self.assertTrue(manager.process(e3, _judgment(e3, passed=True)).alert_sent)
+
+    def test_structured_chinese_alert_contains_all_required_sections(self) -> None:
+        from layer1.liquidation_stream import LiquidationStream
+
+        stream = LiquidationStream(window_minutes=5)
+        stream.record_event("CATIUSDT", "SELL", 12_500.0, now_sec=1_000_000.0)
+        stream.record_event("CATIUSDT", "BUY", 86_000.0, now_sec=1_000_060.0)
+        summary = stream.get_summary("CATIUSDT", now_sec=1_000_060.0)
+        self.assertEqual(summary.covered_minutes, 2)
+        self.assertAlmostEqual(summary.long_liq_usd or 0.0, 12_500.0)
+        self.assertAlmostEqual(summary.short_liq_usd or 0.0, 86_000.0)
+
+        manager = Layer3AlertManager(Layer3Config(cooldown_minutes=30), dry_run=True)
+        ev = _event("CATI")
+        ev.snapshot.price = 0.05169
+        ev.snapshot.price_change_pct_24h = 26.6
+        ev.snapshot.ref_minute_price = 0.05165
+        ev.snapshot.ref_minute_ts_ms = 1798202700000
+        ev.snapshot.top_position_ts_ms = 1798202700000
+        ev.snapshot.open_interest = 136_421_833.0
+        ev.snapshot.open_interest_value = 136_421_833.0 * 0.05169
+        ev.snapshot.whale_long_qty = 27_648_743.0
+        ev.snapshot.whale_short_qty = 6_171_423.0
+        ev.snapshot.whale_long_count = 85
+        ev.snapshot.whale_short_count = 27
+        ev.snapshot.whale_long_profit_count = 85
+        ev.snapshot.whale_short_profit_count = 4
+        ev.snapshot.whale_long_avg_price = 0.047104
+        ev.snapshot.whale_short_avg_price = 0.03566
+        ev.snapshot.smart_money_ls_ratio = 3.382
+        ev.snapshot.smart_money_net_1h_usd = 90_000.0
+        ev.snapshot.smart_money_net_24h_usd = 796_000.0
+        ev.snapshot.whale_long_oi_share_pct = 17.6
+        ev.snapshot.smart_money_update_ts_ms = 1798202700000
+        ev.snapshot.whale_sample_mode = "binance_smart_money"
+        ev.snapshot.top_trader_long_short_ratio = 1.158
+        ev.snapshot.long_short_ratio = 0.84
+        ev.snapshot.taker_buy_sell_ratio = 1.53
+        ev.snapshot.funding_rate = 0.00005
+        ev.snapshot.liq_window_minutes = 5
+        ev.snapshot.liq_covered_minutes = 2
+        ev.snapshot.liq_long_usd = 12_500.0
+        ev.snapshot.liq_short_usd = 86_000.0
+        ev.extra_context["metrics_delta"] = {
+            "prev_whale_long_qty": 26_500_000.0,
+            "prev_whale_short_qty": 6_300_000.0,
+            "prev_smart_money_ls": 3.12,
+            "prev_top_trader_ls": 1.11,
+            "oi_window_change_pct": 6.4,
+            "oi_window_minutes": 15,
+        }
+
+        j = Layer2Judgment(
+            event_id=ev.event_id,
+            symbol="CATI",
+            passed=True,
+            reason="买盘突然放量，短线有继续冲高可能。",
+            sentiment="bullish",
+            confidence=0.85,
+        )
+        msg = manager.format_alert_message(ev, j)
+        for expected in (
+            "【CATI 异动·偏涨】",
+            "最新价：",
+            "抓取：",
+            "▸ 巨鲸多侧：",
+            "▸ 巨鲸空侧：",
+            "▸ 两侧人数/均价：多 85人(85/85盈)/0.047104",
+            "空 27人(4/27盈)/0.03566",
+            "▸ 巨鲸多空比：3.120 → 3.382",
+            "▸ 聪明钱净流：1h +9.00万U｜24h +79.60万U（多头占OI 17.6%）",
+            "▸ 同窗爆仓(5m)：",
+            "有效 2/5分钟",
+            "▸ 资金费率：+0.0050%",
+            "▸ 最新参照：参考1m价",
+            "较15m前 +6.40%",
+            "Qty按枚数假设(币安聪明钱巨鲸样本)",
+            "聪明钱=",
+            "爆仓为WS部分覆盖",
+        ):
+            self.assertIn(expected, msg)
 
 
 if __name__ == "__main__":

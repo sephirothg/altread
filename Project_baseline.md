@@ -8,28 +8,34 @@
 - [x] Layer 2 live 2-hour fetchers + local Ollama client (`CryptoNewsSource` RSS/CryptoPanic, `RedditSocialSource`, `BinanceSquareSource`, `XSocialSource`, `OllamaClient`)
 - [x] Layer 3 alerting & cooldown (strict L1+L2 dual gate + 30-min per-coin cooldown + Tailscale → Mac Mini iMessage via HTTP webhook — **verified live HTTP 200 delivery** + JSONL audit log)
 - [x] Custom signal extension hooks designed & documented (`layer1/extensions.py`, `layer2/extensions.py`, `utils/extension_hooks.py`, `docs/extension_hooks.md`)
+- [x] Pure-Python on-chain flow monitoring extension (`layer1/onchain.py`, `utils/onchain_hooks.py` — EVM via Alchemy + GoPlus, TON via tonapi.io, 0 LLM cost, 5m throttled polling)
+- [x] Binance real-time forced liquidation WebSocket (`layer1/liquidation_stream.py`) + Binance Smart Money whale metrics (headcount, win ratio, avg entry, 1h/24h net flows) + structured Chinese iMessage alert format
+- [x] Pure-Python multi-factor risk scorer (`layer1/risk_scorer.py`) + 3-tier priority routing (`P0` Critical Distribution/Dump Risk fast-path, `P1` Pivot Warning, `P2` Normal) with per-tier cooldown penetration (`10m`/`15m`/`30m`) & Beijing quiet hours (`00:00–09:00` UTC+8: `P0` only)
+- [x] Zero-token retrospective review pipeline (`scripts/review_decisions.py`) grading `logs/decisions.jsonl` against subsequent Binance 15m klines into compact `logs/weekly_review.md`
 - [x] Isolated historical cohort research scaffold (`research/history_fetcher.py`, `research/fingerprint.py`, `research/run_study.py`, `research/cases.example.json`) + `README.md`
 
 ## Watchlist
-Verified live on Binance USDT-M Futures (`status=TRADING`):
-- `LAB` → `LABUSDT`
-- `4` → `4USDT`
-- `FOLKS` → `FOLKSUSDT`
-- `ZEST` → `ZESTUSDT`
+Verified live on Binance USDT-M Futures (`status=TRADING`) + on-chain contract configured:
+- `LAB` → `LABUSDT` (BSC)
+- `4` → `4USDT` (BSC)
+- `FOLKS` → `FOLKSUSDT` (BSC)
+- `ZEST` → `ZESTUSDT` (BSC)
+- `CATI` → `CATIUSDT` (TON)
+- `IDOL` → `IDOLUSDT` (BSC)
 
 Managed in `config/coins.json`; supports shorthand strings, per-coin `threshold_overrides`, and `custom_metadata`, plus CLI `--add-coin` / `--remove-coin` / `--list-coins`.
 
 ## What Was Created
 - `config/`: `coins.json`, `watchlist.py`, `settings.py`
-- `layer1/`: `binance_client.py` (live Binance USDT-M perp client + `MockMarketDataClient`), `rules.py` (price, volume spike with USD floor, OI spike, delta/crossing L/S ratio, delta smart-money proxies), `detector.py`, `poller.py`, `extensions.py`
+- `layer1/`: `binance_client.py` (live Binance USDT-M perp client + Smart Money API + 30d daily context + `MockMarketDataClient`), `rules.py` (price, volume spike with dynamic 3-factor USD floor, OI spike, delta/crossing L/S ratio, delta smart-money proxies), `risk_scorer.py` (5-factor pure-Python P0/P1/P2 risk scorer), `onchain.py`, `liquidation_stream.py`, `detector.py`, `poller.py`, `extensions.py`
 - `layer2/`: `interface.py`, `http_utils.py` (numeric-ticker-safe symbol matching), `news_source.py` (RSS + optional CryptoPanic), `social_sources.py` (Reddit JSON, Binance Announcements/Square, X API v2 / RSS bridge), `sources.py`, `ollama_client.py`, `analyzer.py`, `extensions.py`
-- `layer3/`: `cooldown.py` (30-min per-coin cooldown with JSON persistence), `imessage.py` (`IMessageWebhookChannel`, `IMessageSSHChannel`, `IMessageChannel` router), `alert_manager.py` (dual-layer gate + JSONL audit log)
+- `layer3/`: `cooldown.py` (per-tier cooldown with JSON persistence: `P0` 10m / `P1` 15m / `P2` 30m), `imessage.py` (`IMessageWebhookChannel` multi-recipient, `IMessageSSHChannel`, `IMessageChannel` router), `alert_manager.py` (dual-layer gate, P0 fast-path, Beijing `00:00-09:00` quiet hours, structured Chinese alerts, JSONL audit log)
 - `research/`: `history_fetcher.py`, `fingerprint.py`, `run_study.py`, `cases.example.json` (isolated historical microstructure cohort analysis)
-- `scripts/`: `verify_live.py` (live Binance & Ollama health check), `mac_mini_imessage_bridge.py` (optional stdlib HTTP bridge for Mac Mini over Tailscale)
-- `utils/`: `env.py`, `logging_config.py`, `models.py`, `pipeline.py`, `extension_hooks.py`
+- `scripts/`: `verify_live.py` (live Binance & Ollama health check), `review_decisions.py` (zero-token retrospective decision audit), `mac_mini_imessage_bridge.py` (optional stdlib HTTP bridge for Mac Mini over Tailscale)
+- `utils/`: `env.py`, `logging_config.py`, `models.py`, `pipeline.py`, `extension_hooks.py`, `onchain_hooks.py`
 - `docs/extension_hooks.md`: Architecture and registration guide for custom signal modules
 - `main.py`: CLI entrypoint (`--dry-run`, `--mock`, `--simulate-spike`, `--once`, `--cycles`, `--list-coins`, `--add-coin`, `--remove-coin`)
-- `tests/`: 31 unit & integration tests across config, Layer 1, Layer 2, Layer 3, extension hooks, and `research/`
+- `tests/`: 40 unit & integration tests across config, Layer 1, Layer 2, Layer 3, on-chain, risk scoring, quiet hours, retrospective review, extension hooks, and `research/`
 
 ## Key Decisions
 - Zero mandatory third-party Python packages (uses Python 3.11+ stdlib only) so it runs cleanly on Windows out of the box.
@@ -46,7 +52,10 @@ Managed in `config/coins.json`; supports shorthand strings, per-coin `threshold_
 3. Build custom microstructure signal modules via `ExtensionHookBundle` (see `docs/extension_hooks.md`) from validated `research/` findings.
 
 ## Notes for next session
-- All 31 unit & integration tests pass on Python 3.14.7 (`C:\Users\Sephi\AppData\Local\Python\bin\python.exe -m unittest discover -s tests -v`).
-- Layer 1 rules use delta/crossing L/S & smart-money triggers + `MIN_INTERVAL_VOLUME_USD=15000` floor; `MonitorPipeline` skips Layer 2 when a coin is already in its 30-min cooldown; Layer 2 prompt supports both bullish & bearish setups.
-- Post-optimization 10-min live dry-run (40 polls across `LAB`, `4`, `FOLKS`, `ZEST`): 1 genuine trigger (`LAB` 12.56x volume spike `$23,885` vs `$1,901` avg -> L2 `passed=True`, `bullish`, `conf=0.85` in ~7s), 0 static false positives.
-- Tailscale → Mac Mini iMessage HTTP bridge verified end-to-end (`HTTP 200`). `.env` is set to `APP_ENV=production`, `DRY_RUN=false`, `IMESSAGE_ENABLED=true`.
+- All 40 unit & integration tests pass on Python 3.14.7 (`C:\Users\Sephi\AppData\Local\Python\bin\python.exe -m unittest discover -s tests -v`).
+- Layer 1 rules use delta/crossing L/S & smart-money triggers + dynamic 3-factor volume floor (`max($50k, 0.5% * OI_USD, 2.5x * 24h_vol/1440)`) + 5-factor pure-Python `RiskScorer`.
+- Priority tiers & quiet hours:
+  - `P2` (Normal): 30m cooldown, requires Layer 2 pass, suppressed during Beijing `00:00–09:00`.
+  - `P1` (Pivot Warning, score `3–4`): 15m cooldown (penetrates `P2`), runs through Layer 2, suppressed during Beijing `00:00–09:00`.
+  - `P0` (Critical Distribution/Dump Risk, score `>=5` & `>=2` factors): 10m cooldown (penetrates `P1`/`P2`), fast-path bypasses Layer 2 (`P0_BYPASS_LAYER2=true`), **pushes 24/7 including `00:00–09:00` Beijing Time**.
+- Tailscale → Mac Mini iMessage HTTP bridge verified end-to-end (`HTTP 200`, multi-recipient). `.env` is set to `APP_ENV=production`, `DRY_RUN=false`, `IMESSAGE_ENABLED=true`.

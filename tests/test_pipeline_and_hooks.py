@@ -113,6 +113,7 @@ class TestPipelineAndExtensionHooks(unittest.TestCase):
                     enabled=True,
                     cooldown_minutes=30,
                     decision_log_path=decision_log,
+                    quiet_hours_enabled=False,
                 ),
             )
 

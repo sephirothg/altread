@@ -14,6 +14,7 @@ from typing import Any
 
 from config.settings import BinanceConfig
 from config.watchlist import CoinConfig
+from layer1.liquidation_stream import LiquidationStream
 from utils.models import MarketSnapshot, utc_now
 
 logger = logging.getLogger(__name__)
@@ -34,9 +35,52 @@ class MarketDataClient(ABC):
 class BinanceFuturesClient(MarketDataClient):
     """Pure-Python REST client for Binance USDT-M perpetual futures public APIs."""
 
-    def __init__(self, config: BinanceConfig) -> None:
+    def __init__(
+        self,
+        config: BinanceConfig,
+        *,
+        liquidation_stream: LiquidationStream | None = None,
+    ) -> None:
         self.config = config
         self._base_url = config.base_url.rstrip("/")
+        self._liquidation_stream = liquidation_stream
+        # symbol -> (fetched_at_epoch, low_30d, high_30d, daily_upper_wick_pct)
+        self._daily_ctx_cache: dict[str, tuple[float, float | None, float | None, float | None]] = {}
+
+    def _safe_daily_context(self, symbol: str) -> tuple[float | None, float | None, float | None]:
+        """Fetch 30-day low/high and current daily upper-wick %, cached for 30 minutes."""
+        now = time.time()
+        cached = self._daily_ctx_cache.get(symbol)
+        if cached is not None and (now - cached[0]) < 1800:
+            return cached[1], cached[2], cached[3]
+
+        klines = self._safe_optional(
+            "/fapi/v1/klines",
+            {"symbol": symbol, "interval": "1d", "limit": 30},
+            "klines_30d",
+        )
+        if not isinstance(klines, list) or not klines:
+            return (cached[1], cached[2], cached[3]) if cached else (None, None, None)
+
+        lows = [self._to_float(k[3]) for k in klines if isinstance(k, list) and len(k) > 4]
+        highs = [self._to_float(k[2]) for k in klines if isinstance(k, list) and len(k) > 4]
+        valid_lows = [x for x in lows if x is not None and x > 0]
+        valid_highs = [x for x in highs if x is not None and x > 0]
+        low_30d = min(valid_lows) if valid_lows else None
+        high_30d = max(valid_highs) if valid_highs else None
+
+        upper_wick_pct: float | None = None
+        last_bar = klines[-1]
+        if isinstance(last_bar, list) and len(last_bar) > 4:
+            o = self._to_float(last_bar[1])
+            h = self._to_float(last_bar[2])
+            c = self._to_float(last_bar[4])
+            if o and h and c and c > 0:
+                body_top = max(o, c)
+                upper_wick_pct = round(max(0.0, (h - body_top) / body_top * 100.0), 2)
+
+        self._daily_ctx_cache[symbol] = (now, low_30d, high_30d, upper_wick_pct)
+        return low_30d, high_30d, upper_wick_pct
 
     def _get_json(self, path: str, params: dict[str, Any] | None = None) -> Any:
         query = f"?{urllib.parse.urlencode(params)}" if params else ""
@@ -63,6 +107,57 @@ class BinanceFuturesClient(MarketDataClient):
             return self._get_json(path, params)
         except MarketDataError as exc:
             logger.debug("Optional Binance metric '%s' unavailable: %s", label, exc)
+            return None
+
+    def _safe_smart_money_stats(self, symbol: str, time_range: str) -> float | None:
+        """Fetch net whale inflow (longWhalePositions - shortWhalePositions) in USD."""
+        url = (
+            "https://www.binance.com/bapi/futures/v1/public/future/smart-money/signal/details/stats"
+            f"?symbol={urllib.parse.quote(symbol)}&timeRange={urllib.parse.quote(time_range)}"
+        )
+        req = urllib.request.Request(
+            url,
+            headers={
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+                "Accept": "application/json",
+            },
+            method="GET",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=self.config.timeout_seconds) as resp:
+                payload = json.loads(resp.read().decode("utf-8"))
+                data = payload.get("data") if isinstance(payload, dict) else None
+                if not isinstance(data, dict):
+                    return None
+                lw = self._to_float(data.get("longWhalePositions"))
+                sw = self._to_float(data.get("shortWhalePositions"))
+                if lw is None or sw is None:
+                    return None
+                return round(lw - sw, 2)
+        except Exception as exc:
+            logger.debug("Smart Money %s stats unavailable for %s: %s", time_range, symbol, exc)
+            return None
+
+    def _safe_smart_money(self, symbol: str) -> dict[str, Any] | None:
+        url = (
+            "https://www.binance.com/bapi/futures/v1/public/future/smart-money/signal/overview"
+            f"?symbol={urllib.parse.quote(symbol)}"
+        )
+        req = urllib.request.Request(
+            url,
+            headers={
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+                "Accept": "application/json",
+            },
+            method="GET",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=self.config.timeout_seconds) as resp:
+                payload = json.loads(resp.read().decode("utf-8"))
+                data = payload.get("data") if isinstance(payload, dict) else None
+                return data if isinstance(data, dict) else None
+        except Exception as exc:
+            logger.debug("Optional Binance Smart Money unavailable for %s: %s", symbol, exc)
             return None
 
     @staticmethod
@@ -97,6 +192,11 @@ class BinanceFuturesClient(MarketDataClient):
             {"symbol": symbol, "period": period, "limit": 1},
             "top_trader_ls_ratio",
         )
+        top_acct_ls = self._safe_optional(
+            "/futures/data/topLongShortAccountRatio",
+            {"symbol": symbol, "period": period, "limit": 1},
+            "top_trader_account_ls_ratio",
+        )
         taker_ls = self._safe_optional(
             "/futures/data/takerlongshortRatio",
             {"symbol": symbol, "period": period, "limit": 1},
@@ -107,6 +207,10 @@ class BinanceFuturesClient(MarketDataClient):
             {"symbol": symbol},
             "premium_index",
         )
+        smart_money = self._safe_smart_money(symbol)
+        sm_net_1h = self._safe_smart_money_stats(symbol, "1h")
+        sm_net_24h = self._safe_smart_money_stats(symbol, "24h")
+        low_30d, high_30d, daily_upper_wick_pct = self._safe_daily_context(symbol)
 
         price = self._to_float(ticker.get("lastPrice"), 0.0) or 0.0
         price_change_pct_24h = self._to_float(ticker.get("priceChangePercent"))
@@ -116,27 +220,119 @@ class BinanceFuturesClient(MarketDataClient):
         open_interest_value = open_interest * price if price > 0 else None
 
         interval_volume: float | None = None
+        ref_minute_price: float | None = None
+        ref_minute_ts_ms: int | None = None
         if isinstance(klines, list) and klines:
             # Prefer the most recent completed 1m candle when two candles are returned.
             candle = klines[-2] if len(klines) >= 2 else klines[-1]
             if isinstance(candle, list) and len(candle) > 7:
+                ref_minute_ts_ms = int(candle[0])
+                ref_minute_price = self._to_float(candle[4])
                 interval_volume = self._to_float(candle[7])  # quote asset volume
 
         long_short_ratio: float | None = None
+        global_ls_ts_ms: int | None = None
         if isinstance(global_ls, list) and global_ls:
             long_short_ratio = self._to_float(global_ls[-1].get("longShortRatio"))
+            if global_ls[-1].get("timestamp") is not None:
+                global_ls_ts_ms = int(global_ls[-1]["timestamp"])
 
         top_trader_ls: float | None = None
+        top_pos_long_pct: float | None = None
+        top_pos_short_pct: float | None = None
+        top_pos_ts_ms: int | None = None
         if isinstance(top_ls, list) and top_ls:
             top_trader_ls = self._to_float(top_ls[-1].get("longShortRatio"))
+            top_pos_long_pct = self._to_float(top_ls[-1].get("longAccount"))
+            top_pos_short_pct = self._to_float(top_ls[-1].get("shortAccount"))
+            if top_ls[-1].get("timestamp") is not None:
+                top_pos_ts_ms = int(top_ls[-1]["timestamp"])
+
+        top_acct_ratio: float | None = None
+        if isinstance(top_acct_ls, list) and top_acct_ls:
+            top_acct_ratio = self._to_float(top_acct_ls[-1].get("longShortRatio"))
 
         taker_buy_sell: float | None = None
         if isinstance(taker_ls, list) and taker_ls:
             taker_buy_sell = self._to_float(taker_ls[-1].get("buySellRatio"))
 
         funding_rate: float | None = None
+        mark_price: float | None = None
+        next_funding_time_ms: int | None = None
         if isinstance(premium, dict):
             funding_rate = self._to_float(premium.get("lastFundingRate"))
+            mark_price = self._to_float(premium.get("markPrice"))
+            if premium.get("nextFundingTime") is not None:
+                next_funding_time_ms = int(premium["nextFundingTime"])
+
+        # Prefer real Binance Smart Money whale sample; fall back to OI * top-position estimate.
+        whale_long_qty: float | None = None
+        whale_short_qty: float | None = None
+        whale_long_count: int | None = None
+        whale_short_count: int | None = None
+        whale_long_avg_price: float | None = None
+        whale_short_avg_price: float | None = None
+        whale_long_profit_count: int | None = None
+        whale_short_profit_count: int | None = None
+        smart_money_ls_ratio: float | None = None
+        smart_money_update_ts_ms: int | None = None
+        whale_sample_mode = "binance_top_pos_oi_est"
+
+        if isinstance(smart_money, dict) and smart_money.get("longWhalesQty") is not None:
+            whale_long_qty = self._to_float(smart_money.get("longWhalesQty"))
+            whale_short_qty = self._to_float(smart_money.get("shortWhalesQty"))
+            whale_long_avg_price = self._to_float(smart_money.get("longWhalesAvgEntryPrice"))
+            whale_short_avg_price = self._to_float(smart_money.get("shortWhalesAvgEntryPrice"))
+            smart_money_ls_ratio = self._to_float(smart_money.get("longShortRatio"))
+            try:
+                whale_long_count = int(smart_money["longWhales"]) if smart_money.get("longWhales") is not None else None
+                whale_short_count = int(smart_money["shortWhales"]) if smart_money.get("shortWhales") is not None else None
+                whale_long_profit_count = (
+                    int(smart_money["longProfitWhales"])
+                    if smart_money.get("longProfitWhales") is not None
+                    else None
+                )
+                whale_short_profit_count = (
+                    int(smart_money["shortProfitWhales"])
+                    if smart_money.get("shortProfitWhales") is not None
+                    else None
+                )
+                smart_money_update_ts_ms = (
+                    int(smart_money["updateTime"])
+                    if smart_money.get("updateTime") is not None
+                    else None
+                )
+            except (TypeError, ValueError):
+                pass
+            whale_sample_mode = "binance_smart_money"
+        else:
+            whale_long_qty = (
+                open_interest * top_pos_long_pct
+                if open_interest > 0 and top_pos_long_pct is not None
+                else None
+            )
+            whale_short_qty = (
+                open_interest * top_pos_short_pct
+                if open_interest > 0 and top_pos_short_pct is not None
+                else None
+            )
+
+        whale_long_oi_share_pct = (
+            round(whale_long_qty / open_interest * 100.0, 2)
+            if whale_long_qty is not None and open_interest > 0
+            else None
+        )
+
+        liq_window = 5
+        liq_covered: int | None = None
+        liq_long_usd: float | None = None
+        liq_short_usd: float | None = None
+        if self._liquidation_stream is not None:
+            liq = self._liquidation_stream.get_summary(symbol)
+            liq_window = liq.window_minutes
+            liq_covered = liq.covered_minutes
+            liq_long_usd = liq.long_liq_usd
+            liq_short_usd = liq.short_liq_usd
 
         if self.config.request_delay_ms > 0:
             time.sleep(self.config.request_delay_ms / 1000.0)
@@ -156,6 +352,36 @@ class BinanceFuturesClient(MarketDataClient):
             top_trader_long_short_ratio=top_trader_ls,
             taker_buy_sell_ratio=taker_buy_sell,
             funding_rate=funding_rate,
+            mark_price=mark_price,
+            next_funding_time_ms=next_funding_time_ms,
+            ref_minute_price=ref_minute_price,
+            ref_minute_ts_ms=ref_minute_ts_ms,
+            top_position_long_pct=top_pos_long_pct,
+            top_position_short_pct=top_pos_short_pct,
+            top_position_ts_ms=top_pos_ts_ms,
+            top_account_long_short_ratio=top_acct_ratio,
+            global_ls_ts_ms=global_ls_ts_ms,
+            whale_long_qty=whale_long_qty,
+            whale_short_qty=whale_short_qty,
+            whale_long_count=whale_long_count,
+            whale_short_count=whale_short_count,
+            whale_long_avg_price=whale_long_avg_price,
+            whale_short_avg_price=whale_short_avg_price,
+            whale_long_profit_count=whale_long_profit_count,
+            whale_short_profit_count=whale_short_profit_count,
+            smart_money_ls_ratio=smart_money_ls_ratio,
+            smart_money_update_ts_ms=smart_money_update_ts_ms,
+            smart_money_net_1h_usd=sm_net_1h,
+            smart_money_net_24h_usd=sm_net_24h,
+            whale_long_oi_share_pct=whale_long_oi_share_pct,
+            whale_sample_mode=whale_sample_mode,
+            liq_window_minutes=liq_window,
+            liq_covered_minutes=liq_covered,
+            liq_long_usd=liq_long_usd,
+            liq_short_usd=liq_short_usd,
+            low_30d=low_30d,
+            high_30d=high_30d,
+            daily_upper_wick_pct=daily_upper_wick_pct,
         )
 
 

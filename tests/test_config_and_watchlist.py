@@ -16,9 +16,11 @@ class TestConfigAndWatchlist(unittest.TestCase):
     def test_load_default_project_watchlist(self) -> None:
         coins = load_watchlist(Path("config/coins.json"))
         symbols = [c.symbol for c in coins]
-        self.assertEqual(symbols, ["LAB", "4", "FOLKS", "ZEST"])
-        self.assertEqual(coins[0].binance_symbol, "LABUSDT")
-        self.assertEqual(coins[1].binance_symbol, "4USDT")
+        for core in ("LAB", "4", "FOLKS", "ZEST"):
+            self.assertIn(core, symbols)
+        by_sym = {c.symbol: c for c in coins}
+        self.assertEqual(by_sym["LAB"].binance_symbol, "LABUSDT")
+        self.assertEqual(by_sym["4"].binance_symbol, "4USDT")
 
     def test_watchlist_scales_and_supports_shorthand_and_overrides(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

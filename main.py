@@ -12,8 +12,10 @@ from layer1 import (
     BinanceFuturesClient,
     Layer1HookRegistry,
     Layer1Poller,
+    LiquidationStream,
     MockMarketDataClient,
 )
+from utils.onchain_hooks import build_onchain_hook_bundle
 from layer2 import (
     DryRunOllamaClient,
     Layer2Analyzer,
@@ -42,11 +44,19 @@ def build_runtime(
     l2_hooks = layer2_hooks or Layer2HookRegistry()
     # Passive hook: surfaces per-coin custom_metadata to Layer 2 only if configured.
     l2_hooks.register_context_source(CoinMetadataContextHook())
+    # Pure-Python on-chain whale/exchange flow extension (0 cloud token, live mode only).
+    if not use_mock and config.onchain.enabled:
+        build_onchain_hook_bundle(config.onchain).register_into(l1_hooks, l2_hooks)
+
+    liq_stream: LiquidationStream | None = None
+    if not use_mock:
+        liq_stream = LiquidationStream(window_minutes=5)
+        liq_stream.start()
 
     market_client = (
         MockMarketDataClient(spike_symbol=simulate_spike)
         if use_mock
-        else BinanceFuturesClient(config.binance)
+        else BinanceFuturesClient(config.binance, liquidation_stream=liq_stream)
     )
     llm_client = DryRunOllamaClient() if use_mock else OllamaClient(config.layer2)
 

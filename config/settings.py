@@ -40,8 +40,10 @@ class BinanceConfig:
 @dataclass(slots=True)
 class Layer1Thresholds:
     price_change_pct: float = 3.0
-    volume_spike_multiplier: float = 2.5
-    min_interval_volume_usd: float = 15000.0
+    volume_spike_multiplier: float = 3.0
+    min_interval_volume_usd: float = 50000.0
+    min_volume_oi_pct: float = 0.5
+    min_volume_24h_avg_multiplier: float = 2.5
     oi_change_pct: float = 5.0
     ls_ratio_change_pct: float = 15.0
     ls_ratio_extreme_high: float = 2.5
@@ -61,6 +63,12 @@ class Layer1Thresholds:
             ),
             min_interval_volume_usd=float(
                 overrides.get("min_interval_volume_usd", self.min_interval_volume_usd)
+            ),
+            min_volume_oi_pct=float(
+                overrides.get("min_volume_oi_pct", self.min_volume_oi_pct)
+            ),
+            min_volume_24h_avg_multiplier=float(
+                overrides.get("min_volume_24h_avg_multiplier", self.min_volume_24h_avg_multiplier)
             ),
             oi_change_pct=float(overrides.get("oi_change_pct", self.oi_change_pct)),
             ls_ratio_change_pct=float(
@@ -116,6 +124,12 @@ class Layer2Config:
 class Layer3Config:
     enabled: bool = True
     cooldown_minutes: int = 30
+    p1_cooldown_minutes: int = 15
+    p0_cooldown_minutes: int = 10
+    p0_bypass_layer2: bool = True
+    quiet_hours_enabled: bool = True
+    quiet_hours_start_bj: int = 0
+    quiet_hours_end_bj: int = 9
     cooldown_state_path: Path = Path("data/cooldown_state.json")
     decision_log_path: Path = Path("logs/decisions.jsonl")
     imessage_enabled: bool = False
@@ -128,6 +142,21 @@ class Layer3Config:
     imessage_recipient: str = ""
     imessage_webhook_url: str = ""
     imessage_api_token: str = ""
+
+
+@dataclass(slots=True)
+class OnChainConfig:
+    enabled: bool = True
+    poll_interval_seconds: int = 300
+    lookback_minutes: int = 60
+    top_holders_limit: int = 8
+    large_transfer_supply_pct: float = 0.25
+    large_transfer_usd_floor: float = 50000.0
+    cex_flow_supply_pct: float = 0.20
+    split_min_recipients: int = 3
+    timeout_seconds: float = 12.0
+    alchemy_api_key: str = ""
+    etherscan_api_key: str = ""
 
 
 @dataclass(slots=True)
@@ -145,6 +174,7 @@ class AppConfig:
     layer1: Layer1Config = field(default_factory=Layer1Config)
     layer2: Layer2Config = field(default_factory=Layer2Config)
     layer3: Layer3Config = field(default_factory=Layer3Config)
+    onchain: OnChainConfig = field(default_factory=OnChainConfig)
     logging: LoggingConfig = field(default_factory=LoggingConfig)
 
 
@@ -154,8 +184,10 @@ def load_config(env_path: str | Path = ".env") -> AppConfig:
 
     thresholds = Layer1Thresholds(
         price_change_pct=get_float("PRICE_CHANGE_PCT_THRESHOLD", 3.0),
-        volume_spike_multiplier=get_float("VOLUME_SPIKE_MULTIPLIER", 2.5),
-        min_interval_volume_usd=get_float("MIN_INTERVAL_VOLUME_USD", 15000.0),
+        volume_spike_multiplier=get_float("VOLUME_SPIKE_MULTIPLIER", 3.0),
+        min_interval_volume_usd=get_float("MIN_INTERVAL_VOLUME_USD", 50000.0),
+        min_volume_oi_pct=get_float("MIN_VOLUME_OI_PCT", 0.5),
+        min_volume_24h_avg_multiplier=get_float("MIN_VOLUME_24H_AVG_MULTIPLIER", 2.5),
         oi_change_pct=get_float("OI_CHANGE_PCT_THRESHOLD", 5.0),
         ls_ratio_change_pct=get_float("LS_RATIO_CHANGE_PCT_THRESHOLD", 15.0),
         ls_ratio_extreme_high=get_float("LS_RATIO_EXTREME_HIGH", 2.5),
@@ -207,6 +239,12 @@ def load_config(env_path: str | Path = ".env") -> AppConfig:
         layer3=Layer3Config(
             enabled=get_bool("LAYER3_ENABLED", True),
             cooldown_minutes=get_int("ALERT_COOLDOWN_MINUTES", 30),
+            p1_cooldown_minutes=get_int("P1_COOLDOWN_MINUTES", 15),
+            p0_cooldown_minutes=get_int("P0_COOLDOWN_MINUTES", 10),
+            p0_bypass_layer2=get_bool("P0_BYPASS_LAYER2", True),
+            quiet_hours_enabled=get_bool("QUIET_HOURS_ENABLED", True),
+            quiet_hours_start_bj=get_int("QUIET_HOURS_START_BJ", 0),
+            quiet_hours_end_bj=get_int("QUIET_HOURS_END_BJ", 9),
             cooldown_state_path=Path(get_str("COOLDOWN_STATE_PATH", "data/cooldown_state.json")),
             decision_log_path=Path(get_str("DECISION_LOG_PATH", "logs/decisions.jsonl")),
             imessage_enabled=get_bool("IMESSAGE_ENABLED", False),
@@ -219,6 +257,19 @@ def load_config(env_path: str | Path = ".env") -> AppConfig:
             imessage_recipient=get_str("IMESSAGE_RECIPIENT", ""),
             imessage_webhook_url=get_str("IMESSAGE_WEBHOOK_URL", ""),
             imessage_api_token=get_str("IMESSAGE_API_TOKEN", ""),
+        ),
+        onchain=OnChainConfig(
+            enabled=get_bool("ONCHAIN_ENABLED", True),
+            poll_interval_seconds=get_int("ONCHAIN_POLL_INTERVAL_SECONDS", 300),
+            lookback_minutes=get_int("ONCHAIN_LOOKBACK_MINUTES", 60),
+            top_holders_limit=get_int("ONCHAIN_TOP_HOLDERS_LIMIT", 8),
+            large_transfer_supply_pct=get_float("ONCHAIN_LARGE_TRANSFER_PCT", 0.25),
+            large_transfer_usd_floor=get_float("ONCHAIN_LARGE_TRANSFER_USD", 50000.0),
+            cex_flow_supply_pct=get_float("ONCHAIN_CEX_FLOW_PCT", 0.20),
+            split_min_recipients=get_int("ONCHAIN_SPLIT_MIN_RECIPIENTS", 3),
+            timeout_seconds=get_float("ONCHAIN_TIMEOUT_SECONDS", 12.0),
+            alchemy_api_key=get_str("ALCHEMY_API_KEY", ""),
+            etherscan_api_key=get_str("ETHERSCAN_API_KEY", ""),
         ),
         logging=LoggingConfig(
             level=get_str("LOG_LEVEL", "INFO"),

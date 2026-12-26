@@ -1,0 +1,343 @@
+"""Unit tests for multi-factor RiskScorer, P0/P1/P2 priority tiers, cooldown penetration, and Beijing quiet hours."""
+
+from __future__ import annotations
+
+import unittest
+from datetime import datetime, timedelta, timezone
+
+from config.settings import Layer1Config, Layer1Thresholds, Layer3Config
+from config.watchlist import CoinConfig
+from layer1.detector import AnomalyDetector
+from layer1.risk_scorer import RiskScorer
+from layer2.interface import TriggerHandler
+from layer3.alert_manager import Layer3AlertManager
+from layer3.cooldown import CooldownManager
+from layer3.imessage import AlertChannel, DeliveryResult
+from utils.models import AnomalyHit, Layer2Judgment, MarketSnapshot, TriggerEvent
+from utils.pipeline import MonitorPipeline
+
+
+class _FakeClock:
+    def __init__(self, start_utc: datetime) -> None:
+        self.now = start_utc
+
+    def __call__(self) -> datetime:
+        return self.now
+
+    def advance(self, *, minutes: float) -> None:
+        self.now = self.now + timedelta(minutes=minutes)
+
+
+class _RecordingChannel(AlertChannel):
+    def __init__(self) -> None:
+        self.sent: list[tuple[str, str, dict | None]] = []
+
+    @property
+    def name(self) -> str:
+        return "recording_channel"
+
+    def send(self, symbol: str, message: str, *, metadata=None) -> DeliveryResult:
+        self.sent.append((symbol, message, metadata))
+        return DeliveryResult(delivered=True, channel=self.name, detail="ok")
+
+
+class _CountingLayer2Handler(TriggerHandler):
+    def __init__(self, *, passed: bool = True, sentiment: str = "bearish") -> None:
+        self.passed = passed
+        self.sentiment = sentiment
+        self.calls: int = 0
+
+    def handle_trigger(self, event: TriggerEvent) -> Layer2Judgment:
+        self.calls += 1
+        return Layer2Judgment(
+            event_id=event.event_id,
+            symbol=event.symbol,
+            passed=self.passed,
+            reason="本地模型确认异动信号有效。",
+            sentiment=self.sentiment,
+            confidence=0.85,
+            model="test-l2",
+        )
+
+
+def _snap(
+    symbol: str = "CATI",
+    *,
+    price: float = 0.10,
+    oi: float = 10_000_000.0,
+    low_30d: float | None = 0.08,
+    upper_wick_pct: float | None = 1.0,
+    taker_ratio: float | None = 1.0,
+    global_ls: float | None = 1.0,
+    sm_net_1h: float | None = 0.0,
+    whale_long_qty: float | None = 2_000_000.0,
+    whale_long_avg: float | None = 0.09,
+    whale_long_oi_share: float | None = 22.0,
+    liq_long_usd: float | None = 0.0,
+    liq_short_usd: float | None = 0.0,
+    liq_covered: int | None = 5,
+    onchain: dict | None = None,
+    ts: datetime | None = None,
+) -> MarketSnapshot:
+    extra = {"onchain_flow": onchain} if onchain else {}
+    return MarketSnapshot(
+        symbol=symbol,
+        binance_symbol=f"{symbol}USDT",
+        timestamp=ts or datetime(2026, 12, 25, 6, 0, tzinfo=timezone.utc),
+        price=price,
+        volume_24h=5_000_000.0,
+        quote_volume_24h=5_000_000.0,
+        open_interest=oi,
+        open_interest_value=oi * price,
+        interval_volume=100_000.0,
+        low_30d=low_30d,
+        high_30d=price * 1.1,
+        daily_upper_wick_pct=upper_wick_pct,
+        taker_buy_sell_ratio=taker_ratio,
+        long_short_ratio=global_ls,
+        smart_money_net_1h_usd=sm_net_1h,
+        whale_long_qty=whale_long_qty,
+        whale_long_avg_price=whale_long_avg,
+        whale_long_oi_share_pct=whale_long_oi_share,
+        liq_long_usd=liq_long_usd,
+        liq_short_usd=liq_short_usd,
+        liq_covered_minutes=liq_covered,
+        extra_signals=extra,
+    )
+
+
+def _event_with_tier(symbol: str, tier: str, *, score: int = 0, summary_zh: str = "") -> TriggerEvent:
+    snap = _snap(symbol=symbol)
+    hit = AnomalyHit(
+        rule_name="risk_critical" if tier == "P0" else ("risk_pivot_warning" if tier == "P1" else "price_change"),
+        metric="risk_score" if tier in {"P0", "P1"} else "price_change_pct",
+        current_value=float(score or 5.0),
+        baseline_value=0.0,
+        threshold=3.0,
+        severity="high" if tier in {"P0", "P1"} else "medium",
+        description="test trigger",
+        metadata={"score": score, "tier": tier},
+    )
+    extra = {}
+    if tier in {"P0", "P1"}:
+        extra["risk_assessment"] = {
+            "score": score,
+            "tier": tier,
+            "summary_zh": summary_zh or "链上大额充进交易所(+3)；处于30日低点3.2x超高位(+2)",
+            "factors": [],
+        }
+    return TriggerEvent(
+        symbol=symbol,
+        binance_symbol=f"{symbol}USDT",
+        snapshot=snap,
+        anomalies=[hit],
+        extra_context=extra,
+        priority=tier,
+    )
+
+
+class TestRiskScorer(unittest.TestCase):
+    def test_risk_tiers_p2_p1_and_p0(self) -> None:
+        scorer = RiskScorer()
+        thresholds = Layer1Thresholds()
+        prev = _snap(price=0.32, oi=10_000_000.0, low_30d=0.10, whale_long_avg=0.31)
+
+        # Normal quiet snapshot -> P2
+        normal = _snap(price=0.09, oi=10_000_000.0, low_30d=0.08)
+        r_norm = scorer.evaluate(normal, [normal], thresholds)
+        self.assertEqual(r_norm.tier, "P2")
+        self.assertLess(r_norm.score, 3)
+
+        # Single strong factor alone (on-chain CEX inflow +3) -> P1, NOT P0
+        single = _snap(
+            price=0.10,
+            low_30d=0.08,
+            onchain={"cex_inflow_pct": 0.45, "cex_inflow_usd": 120_000.0},
+        )
+        r_single = scorer.evaluate(single, [normal], thresholds)
+        self.assertEqual(r_single.score, 3)
+        self.assertEqual(r_single.tier, "P1")
+
+        # Elevated 30d zone (3.2x -> +2) + aggressive sell dump (-2.5%, taker 0.45 -> +1) -> P1 (score=3)
+        pivot = _snap(
+            price=0.312,
+            oi=9_900_000.0,
+            low_30d=0.10,
+            taker_ratio=0.45,
+            whale_long_avg=0.31,
+        )
+        r_pivot = scorer.evaluate(pivot, [prev], thresholds)
+        self.assertEqual(r_pivot.tier, "P1")
+        self.assertEqual(r_pivot.score, 3)
+
+        # Multi-factor resonance -> P0:
+        # CEX inflow (+3) + 3.05x elevated zone (+2) + OI unwind -5% & drop -4.7% (+2)
+        # + broke below whale avg 0.31 (+2) + long liq wave 250k (+2) = 11 pts, 5 factors
+        crash = _snap(
+            price=0.305,
+            oi=9_500_000.0,
+            low_30d=0.10,
+            whale_long_avg=0.31,
+            whale_long_oi_share=25.0,
+            liq_long_usd=250_000.0,
+            liq_short_usd=10_000.0,
+            liq_covered=5,
+            onchain={"cex_inflow_pct": 0.60, "cex_inflow_usd": 180_000.0},
+        )
+        r_crash = scorer.evaluate(crash, [prev], thresholds)
+        self.assertEqual(r_crash.tier, "P0")
+        self.assertGreaterEqual(r_crash.score, 5)
+        self.assertGreaterEqual(len(r_crash.factors), 2)
+
+    def test_detector_emits_p0_trigger_with_risk_assessment(self) -> None:
+        detector = AnomalyDetector(Layer1Config())
+        coin = CoinConfig(symbol="IDOL", binance_symbol="IDOLUSDT")
+        prev = _snap(symbol="IDOL", price=0.32, oi=10_000_000.0, low_30d=0.10, whale_long_avg=0.31)
+        detector.evaluate(coin, prev)
+
+        crash = _snap(
+            symbol="IDOL",
+            price=0.305,
+            oi=9_400_000.0,
+            low_30d=0.10,
+            whale_long_avg=0.31,
+            whale_long_oi_share=22.0,
+            onchain={"cex_inflow_pct": 0.50, "cex_inflow_usd": 150_000.0},
+        )
+        event = detector.evaluate(coin, crash)
+        self.assertIsNotNone(event)
+        assert event is not None
+        self.assertEqual(event.priority, "P0")
+        self.assertIn("risk_assessment", event.extra_context)
+        self.assertEqual(event.extra_context["risk_assessment"]["tier"], "P0")
+        self.assertTrue(any(h.rule_name == "risk_critical" for h in event.anomalies))
+
+
+class TestQuietHoursAndTierCooldowns(unittest.TestCase):
+    def test_beijing_quiet_hours_00_to_09_only_p0_pushes(self) -> None:
+        # 19:00 UTC = 03:00 Beijing Time (inside 00:00-09:00 quiet window)
+        clock = _FakeClock(datetime(2026, 12, 24, 19, 0, tzinfo=timezone.utc))
+        channel = _RecordingChannel()
+        l2 = _CountingLayer2Handler()
+        cfg = Layer3Config(
+            cooldown_minutes=30,
+            p1_cooldown_minutes=15,
+            p0_cooldown_minutes=10,
+            p0_bypass_layer2=True,
+            quiet_hours_enabled=True,
+            quiet_hours_start_bj=0,
+            quiet_hours_end_bj=9,
+            decision_log_path=None,
+        )
+        manager = Layer3AlertManager(
+            cfg,
+            cooldown_manager=CooldownManager(30, now_fn=clock),
+            channel=channel,
+            dry_run=False,
+            now_fn=clock,
+        )
+        pipeline = MonitorPipeline(l2, manager)
+
+        # Boundary checks
+        self.assertTrue(manager.is_quiet_hours(datetime(2026, 12, 24, 16, 0, tzinfo=timezone.utc)))   # 00:00 BJ
+        self.assertTrue(manager.is_quiet_hours(datetime(2026, 12, 25, 0, 59, tzinfo=timezone.utc)))   # 08:59 BJ
+        self.assertFalse(manager.is_quiet_hours(datetime(2026, 12, 25, 1, 0, tzinfo=timezone.utc)))   # 09:00 BJ
+        self.assertFalse(manager.is_quiet_hours(datetime(2026, 12, 24, 15, 59, tzinfo=timezone.utc))) # 23:59 BJ
+
+        # At 03:00 BJ: P2 suppressed, L2 NOT called
+        out_p2 = pipeline.handle_trigger(_event_with_tier("CATI", "P2"))
+        self.assertEqual(out_p2.decision.status, "suppressed_quiet_hours")
+        self.assertFalse(out_p2.decision.alert_sent)
+        self.assertEqual(l2.calls, 0)
+
+        # At 03:00 BJ: P1 suppressed, L2 NOT called
+        out_p1 = pipeline.handle_trigger(_event_with_tier("CATI", "P1", score=3))
+        self.assertEqual(out_p1.decision.status, "suppressed_quiet_hours")
+        self.assertFalse(out_p1.decision.alert_sent)
+        self.assertEqual(l2.calls, 0)
+
+        # At 03:00 BJ: P0 BREAKS THROUGH quiet hours AND bypasses L2 fast-path!
+        out_p0 = pipeline.handle_trigger(_event_with_tier("CATI", "P0", score=6))
+        self.assertEqual(out_p0.decision.status, "sent")
+        self.assertTrue(out_p0.decision.alert_sent)
+        self.assertEqual(out_p0.decision.priority, "P0")
+        self.assertEqual(l2.calls, 0)  # P0 fast-path bypassed L2
+        self.assertEqual(len(channel.sent), 1)
+        self.assertIn("【🚨 CATI 高危·疑似派发砸盘】", channel.sent[0][1])
+        self.assertIn("▸ 风险等级：P0（综合风险分 6）", channel.sent[0][1])
+
+        # Advance 6 hours to 09:00 BJ (01:00 UTC) -> P2 resumes normal push
+        clock.advance(minutes=360)
+        out_day = pipeline.handle_trigger(_event_with_tier("CATI", "P2"))
+        self.assertEqual(out_day.decision.status, "sent")
+        self.assertEqual(l2.calls, 1)
+
+    def test_p1_and_p0_penetrate_p2_cooldown_with_separate_windows(self) -> None:
+        # 06:00 UTC = 14:00 Beijing Time (daytime, outside quiet window)
+        clock = _FakeClock(datetime(2026, 12, 25, 6, 0, tzinfo=timezone.utc))
+        channel = _RecordingChannel()
+        l2 = _CountingLayer2Handler()
+        cfg = Layer3Config(
+            cooldown_minutes=30,
+            p1_cooldown_minutes=15,
+            p0_cooldown_minutes=10,
+            p0_bypass_layer2=True,
+            quiet_hours_enabled=True,
+            decision_log_path=None,
+        )
+        manager = Layer3AlertManager(
+            cfg,
+            cooldown_manager=CooldownManager(30, now_fn=clock),
+            channel=channel,
+            dry_run=False,
+            now_fn=clock,
+        )
+        pipeline = MonitorPipeline(l2, manager)
+
+        # 14:00 -> P2 sends (enters 30m P2 cooldown)
+        self.assertTrue(pipeline.handle_trigger(_event_with_tier("LAB", "P2")).decision.alert_sent)
+        self.assertEqual(l2.calls, 1)
+
+        # 14:05 -> P2 suppressed by 30m P2 cooldown
+        clock.advance(minutes=5)
+        out_p2_dup = pipeline.handle_trigger(_event_with_tier("LAB", "P2"))
+        self.assertEqual(out_p2_dup.decision.status, "suppressed_cooldown")
+        self.assertEqual(l2.calls, 1)
+
+        # 14:05 -> P1 PENETRATES P2 cooldown! (runs L2, enters 15m P1 cooldown)
+        out_p1 = pipeline.handle_trigger(_event_with_tier("LAB", "P1", score=4))
+        self.assertTrue(out_p1.decision.alert_sent)
+        self.assertEqual(l2.calls, 2)
+        self.assertIn("【⚠️ LAB 拐点警惕·", channel.sent[-1][1])
+
+        # 14:10 -> second P1 suppressed by 15m P1 cooldown
+        clock.advance(minutes=5)
+        self.assertEqual(
+            pipeline.handle_trigger(_event_with_tier("LAB", "P1", score=4)).decision.status,
+            "suppressed_cooldown",
+        )
+
+        # 14:10 -> P0 PENETRATES BOTH P2 and P1 cooldowns! (bypasses L2, enters 10m P0 cooldown)
+        out_p0 = pipeline.handle_trigger(_event_with_tier("LAB", "P0", score=7))
+        self.assertTrue(out_p0.decision.alert_sent)
+        self.assertEqual(l2.calls, 2)  # fast-path did not increment L2 calls
+        self.assertIn("【🚨 LAB 高危·疑似派发砸盘】", channel.sent[-1][1])
+
+        # 14:15 -> second P0 suppressed by 10m P0 cooldown
+        clock.advance(minutes=5)
+        self.assertEqual(
+            pipeline.handle_trigger(_event_with_tier("LAB", "P0", score=7)).decision.status,
+            "suppressed_cooldown",
+        )
+
+        # 14:21 (11m after P0, 21m after P2) -> P0 can fire again, while P2 is still cooled down!
+        clock.advance(minutes=6)
+        self.assertTrue(pipeline.handle_trigger(_event_with_tier("LAB", "P0", score=7)).decision.alert_sent)
+        self.assertEqual(
+            pipeline.handle_trigger(_event_with_tier("LAB", "P2")).decision.status,
+            "suppressed_cooldown",
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

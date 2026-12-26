@@ -13,21 +13,26 @@ config/coins.json + .env
         │
         ▼
 Layer 1 (Pure Python, 60s poll, 0 LLM)
-  - Binance USDT-M Futures: price, 1m volume, OI, global L/S, top-trader L/S, taker ratio, funding
-  - Dynamic delta/crossing anomaly rules + minimum USD volume floor
+  - Binance USDT-M Futures: price, 1m volume, OI, global/top L/S, taker ratio, funding, 30d daily range
+  - Binance Smart Money public API: whale headcount, profitable ratio, qty, avg entry, 1h/24h net flows
+  - Binance WebSocket (!forceOrder@arr): rolling 5m long/short forced liquidations
+  - Throttled 5m on-chain monitor (Alchemy EVM + GoPlus / tonapi.io TON): CEX inflows/outflows, splits, large transfers
+  - Dynamic 3-factor volume floor + delta/crossing anomaly rules + 5-factor pure-Python RiskScorer (P0/P1/P2)
   - Extension hooks: SignalProvider + custom AnomalyRule
-        │ TriggerEvent (only on real anomaly & not in cooldown)
+        │ TriggerEvent (priority = P0 | P1 | P2)
         ▼
-Layer 2 (Local Ollama, triggered only by Layer 1)
+Layer 2 (Local Ollama, triggered only by Layer 1; bypassed on P0 fast-path)
   - Parallel 2h context fetch: crypto news RSS/CryptoPanic, Reddit, Binance announcements/Square, optional X
   - Local Ollama structured JSON judgment (bullish & bearish bidirectional setups)
   - Extension hooks: TriggerEnricher + ContextSource
         │ Layer2Judgment
         ▼
-Layer 3 (Dual-layer gate + 30m per-coin cooldown)
-  - Sends ONLY when Layer 1 PASS + Layer 2 PASS + not in cooldown
-  - Tailscale -> Mac Mini iMessage (HTTP webhook bridge or SSH osascript)
-  - Full audit trail in logs/decisions.jsonl
+Layer 3 (Priority-aware gate, per-tier cooldown & Beijing quiet hours)
+  - P2 (Normal): 30m cooldown, requires L1+L2 pass, suppressed 00:00-09:00 UTC+8
+  - P1 (Pivot Warning, risk score 3-4): 15m cooldown (penetrates P2), runs L2, suppressed 00:00-09:00 UTC+8
+  - P0 (Critical Distribution Risk, score >=5 & >=2 factors): 10m cooldown (penetrates P1/P2), L2 fast-path, 24/7 push
+  - Tailscale -> Mac Mini iMessage (multi-recipient HTTP webhook bridge or SSH osascript)
+  - Full audit trail in logs/decisions.jsonl + zero-token review via scripts/review_decisions.py
 ```
 
 ---
@@ -35,12 +40,12 @@ Layer 3 (Dual-layer gate + 30m per-coin cooldown)
 ## Directory Layout
 
 - `config/`: Config-driven coin watchlist (`coins.json`, `watchlist.py`) and typed `.env` settings (`settings.py`).
-- `layer1/`: Pure-Python Binance futures poller, anomaly rules, detector, and Layer 1 extension hooks.
+- `layer1/`: Pure-Python Binance futures poller, Smart Money client, liquidation WS stream, on-chain monitor, 5-factor `RiskScorer`, anomaly rules, detector, and Layer 1 extension hooks.
 - `layer2/`: Trigger handler interface, parallel 2h news/social fetchers, local Ollama JSON client, and Layer 2 hooks.
-- `layer3/`: 30-min per-coin cooldown tracker, Tailscale Mac Mini iMessage transports, and dual-layer alert manager.
-- `utils/`: Shared dataclasses, stdlib `.env` loader, logging setup, pipeline orchestrator, and `ExtensionHookBundle`.
+- `layer3/`: Per-tier cooldown tracker (`P0`/`P1`/`P2`), Beijing quiet hours gate, Tailscale Mac Mini iMessage transports, and alert manager.
+- `utils/`: Shared dataclasses, stdlib `.env` loader, logging setup, pipeline orchestrator, `ExtensionHookBundle`, and `onchain_hooks.py`.
 - `research/`: Isolated historical cohort research module (historical Binance fetcher with disk cache + microstructure fingerprint extractor + Markdown/JSON report generator).
-- `scripts/`: `verify_live.py` (Binance + Ollama check) and `mac_mini_imessage_bridge.py` (Mac Mini HTTP bridge).
+- `scripts/`: `verify_live.py` (Binance + Ollama check), `review_decisions.py` (zero-token retrospective decision audit), and `mac_mini_imessage_bridge.py` (Mac Mini HTTP bridge).
 - `docs/extension_hooks.md`: Guide for plugging custom signal modules into Layer 1 & Layer 2 without editing core code.
 - `tests/`: Unit & integration test suite.
 

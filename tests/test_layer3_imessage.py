@@ -49,6 +49,25 @@ class TestLayer3IMessageTransports(unittest.TestCase):
         self.assertEqual(captured["payload"]["recipient"], "+15551234567")
         self.assertEqual(captured["payload"]["symbol"], "LAB")
 
+    def test_webhook_channel_sends_to_multiple_comma_separated_recipients(self) -> None:
+        sent_to = []
+
+        def fake_opener(req, timeout):
+            payload = json.loads(req.data.decode("utf-8"))
+            sent_to.append(payload["recipient"])
+            return _FakeHTTPResponse(200)
+
+        cfg = Layer3Config(
+            imessage_enabled=True,
+            imessage_webhook_url="http://100.64.0.10:8787/send",
+            imessage_api_token="secret123",
+            imessage_recipient="+15550001111, +15550002222",
+        )
+        channel = IMessageWebhookChannel(cfg, opener=fake_opener)
+        res = channel.send("LAB", "Multi-recipient alert")
+        self.assertTrue(res.delivered)
+        self.assertEqual(sent_to, ["+15550001111", "+15550002222"])
+
     def test_ssh_channel_quotes_message_safely_and_pipes_applescript(self) -> None:
         captured = {}
 

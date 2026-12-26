@@ -67,11 +67,25 @@ class PriceChangeRule(AnomalyRule):
 
 
 class VolumeSpikeRule(AnomalyRule):
-    """Detect abnormal interval volume spike with a minimum USD volume floor."""
+    """Detect abnormal 1m futures volume spike with a dynamic OI + 24h-volume floor."""
 
     @property
     def name(self) -> str:
         return "volume_spike"
+
+    @staticmethod
+    def effective_volume_floor(snapshot: MarketSnapshot, thresholds: Layer1Thresholds) -> float:
+        """Scale minimum 1m USD floor by absolute base, OI share, and 24h avg per-min turnover."""
+        floor = thresholds.min_interval_volume_usd
+        oi_usd = snapshot.open_interest_value or (
+            snapshot.open_interest * snapshot.price if snapshot.price > 0 else 0.0
+        )
+        if oi_usd > 0 and thresholds.min_volume_oi_pct > 0:
+            floor = max(floor, oi_usd * (thresholds.min_volume_oi_pct / 100.0))
+        if snapshot.quote_volume_24h > 0 and thresholds.min_volume_24h_avg_multiplier > 0:
+            avg_per_min_24h = snapshot.quote_volume_24h / 1440.0
+            floor = max(floor, avg_per_min_24h * thresholds.min_volume_24h_avg_multiplier)
+        return floor
 
     def evaluate(
         self,
@@ -84,8 +98,8 @@ class VolumeSpikeRule(AnomalyRule):
         if current_vol is None or current_vol <= 0:
             return None
 
-        # Ignore tiny-liquidity candles (e.g., $500 vs $80 baseline).
-        if current_vol < thresholds.min_interval_volume_usd:
+        dynamic_floor = self.effective_volume_floor(snapshot, thresholds)
+        if current_vol < dynamic_floor:
             return None
 
         past_vols = [
@@ -112,12 +126,16 @@ class VolumeSpikeRule(AnomalyRule):
             threshold=thresholds.volume_spike_multiplier,
             severity=_severity(multiplier / max(thresholds.volume_spike_multiplier, 1e-6)),
             description=(
-                f"Interval volume spiked {multiplier:.2f}x baseline "
+                f"Futures 1m volume spiked {multiplier:.2f}x baseline "
                 f"(${current_vol:,.0f} vs avg ${baseline:,.0f}, "
                 f"threshold {thresholds.volume_spike_multiplier:.2f}x, "
-                f"min ${thresholds.min_interval_volume_usd:,.0f})"
+                f"dynamic floor ${dynamic_floor:,.0f})"
             ),
-            metadata={"interval_volume": current_vol, "samples": len(past_vols)},
+            metadata={
+                "interval_volume": current_vol,
+                "dynamic_floor_usd": round(dynamic_floor, 2),
+                "samples": len(past_vols),
+            },
         )
 
 

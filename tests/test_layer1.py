@@ -102,15 +102,23 @@ class TestLayer1(unittest.TestCase):
         detector = AnomalyDetector(
             Layer1Config(
                 thresholds=Layer1Thresholds(
-                    volume_spike_multiplier=2.5,
-                    min_interval_volume_usd=15_000.0,
+                    volume_spike_multiplier=3.0,
+                    min_interval_volume_usd=50_000.0,
+                    min_volume_oi_pct=0.5,
+                    min_volume_24h_avg_multiplier=2.5,
                 )
             )
         )
-        coin = CoinConfig(symbol="FOLKS", binance_symbol="FOLKSUSDT")
-        self.assertIsNone(detector.evaluate(coin, _snap("FOLKS", interval_volume=89.0)))
-        # 5.9x multiplier, but only $525 (< $15,000 floor) -> must NOT trigger
-        self.assertIsNone(detector.evaluate(coin, _snap("FOLKS", interval_volume=525.0)))
+        coin = CoinConfig(symbol="IDOL", binance_symbol="IDOLUSDT")
+        # OI = $17M -> 0.5% dynamic floor = $85,000
+        self.assertIsNone(detector.evaluate(coin, _snap("IDOL", price=1.0, oi=17_000_000.0, interval_volume=10_000.0)))
+        # $60k is > $50k base and 6x baseline, but below 0.5% OI floor ($85k) -> ignored!
+        self.assertIsNone(detector.evaluate(coin, _snap("IDOL", price=1.0, oi=17_000_000.0, interval_volume=60_000.0)))
+        # $120k clears $85k floor AND >3x baseline -> triggers!
+        ev = detector.evaluate(coin, _snap("IDOL", price=1.0, oi=17_000_000.0, interval_volume=120_000.0))
+        self.assertIsNotNone(ev)
+        assert ev is not None
+        self.assertEqual(ev.anomalies[0].rule_name, "volume_spike")
 
     def test_per_coin_threshold_override_respected(self) -> None:
         detector = AnomalyDetector(

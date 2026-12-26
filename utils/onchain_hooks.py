@@ -1,0 +1,61 @@
+"""Cross-layer wiring for the on-chain flow monitoring extension bundle."""
+
+from __future__ import annotations
+
+from config.settings import OnChainConfig
+from layer1.onchain import OnChainAnomalyRule, OnChainClient, OnChainSignalProvider
+from layer2.extensions import ContextSource
+from utils.extension_hooks import ExtensionHookBundle
+from utils.models import Layer2ContextItem, TriggerEvent, utc_now
+
+
+class OnChainContextSource(ContextSource):
+    """Supplies Layer 1 on-chain flow findings directly to Layer 2 local Ollama."""
+
+    @property
+    def name(self) -> str:
+        return "onchain_flow_context"
+
+    def fetch(self, event: TriggerEvent, lookback_hours: int) -> list[Layer2ContextItem]:
+        sig = event.snapshot.extra_signals.get("onchain_flow")
+        if not isinstance(sig, dict) or not sig:
+            return []
+
+        parts = [f"Chain={sig.get('chain', '').upper()}", f"new_txs={sig.get('new_tx_count', 0)}"]
+        if float(sig.get("cex_inflow_usd") or 0) > 0:
+            parts.append(
+                f"CEX inflow={sig.get('cex_inflow_pct')}% (~${sig.get('cex_inflow_usd'):,.0f})"
+            )
+        if float(sig.get("cex_outflow_usd") or 0) > 0:
+            parts.append(
+                f"CEX outflow={sig.get('cex_outflow_pct')}% (~${sig.get('cex_outflow_usd'):,.0f})"
+            )
+        if int(sig.get("max_split_recipients") or 0) >= 3:
+            parts.append(
+                f"Fan-out split={sig.get('max_split_recipients')} addresses "
+                f"({sig.get('max_split_pct')}%, ~${sig.get('max_split_usd'):,.0f})"
+            )
+
+        return [
+            Layer2ContextItem(
+                source="onchain",
+                title=f"Live on-chain flow alert for {event.symbol}",
+                summary="; ".join(parts),
+                published_at=utc_now(),
+                metadata=sig,
+            )
+        ]
+
+
+def build_onchain_hook_bundle(
+    config: OnChainConfig,
+    *,
+    client: OnChainClient | None = None,
+) -> ExtensionHookBundle:
+    """Create the complete Layer 1 + Layer 2 on-chain monitoring extension bundle."""
+    return ExtensionHookBundle(
+        name="onchain_flow_monitor",
+        layer1_signal_providers=[OnChainSignalProvider(config, client=client)],
+        layer1_rules=[OnChainAnomalyRule(config)],
+        layer2_context_sources=[OnChainContextSource()],
+    )

@@ -19,16 +19,23 @@ logger = logging.getLogger(__name__)
 
 SYSTEM_PROMPT = (
     "You are Layer 2 of a 3-layer altcoin perpetual futures monitor. "
-    "You receive a fresh quantitative Layer 1 anomaly trigger plus recent (last 2 hours) "
-    "news, social posts, and optional custom research context. "
+    "You receive a fresh quantitative Layer 1 anomaly trigger, Python-precomputed "
+    "smart_money_diagnosis flags, plus recent (last 2 hours) news, social posts, and on-chain context. "
+    "Trust the precomputed smart_money_diagnosis flags: if 'trapped_long_whales_not_bullish_support' "
+    "is present, do NOT treat high static long count as bullish; give higher weight to fresh 1h/24h "
+    "net flows, 'short_squeeze_fuel', and on-chain CEX/split signals. "
     "Both bullish (breakout, accumulation, short squeeze) AND bearish (breakdown, distribution, "
     "long liquidation cascade) high-conviction setups are eligible to pass. "
+    "When priority is P1, pay special attention to extra_context.risk_assessment (pivot/distribution "
+    "factors) and confirm whether pullback or distribution risk warrants warning the user. "
     "Distinguish carefully between 24h historical price_change_pct_24h and the fresh short-term "
     "layer1_anomalies; reject minor noise or unconfirmed low-severity flickers. "
     "Respond strictly as a JSON object with keys: "
     '"passed" (boolean), "sentiment" ("bullish"|"bearish"|"neutral"|"unknown"), '
-    '"confidence" (float 0.0-1.0), "reason" (short 1-2 sentence explanation), '
-    'and "summary" (short bullet-free summary of cleaned context).'
+    '"confidence" (float 0.0-1.0), '
+    '"reason" (one very short plain Simplified Chinese sentence <= 35 Chinese characters, '
+    "written for a non-technical reader with NO finance jargon like OI, L/S, taker, or divergence), "
+    'and "summary" (short plain Simplified Chinese summary <= 50 characters).'
 )
 
 
@@ -102,6 +109,7 @@ class Layer2Analyzer(TriggerHandler):
         payload = {
             "symbol": event.symbol,
             "binance_symbol": event.binance_symbol,
+            "priority": event.priority,
             "triggered_at": event.triggered_at.isoformat(),
             "layer1_anomalies": [hit.to_dict() for hit in event.anomalies],
             "metrics_snapshot": event.snapshot.to_dict(),

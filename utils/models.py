@@ -41,6 +41,36 @@ class MarketSnapshot:
     top_trader_long_short_ratio: float | None = None
     taker_buy_sell_ratio: float | None = None
     funding_rate: float | None = None
+    mark_price: float | None = None
+    next_funding_time_ms: int | None = None
+    ref_minute_price: float | None = None
+    ref_minute_ts_ms: int | None = None
+    top_position_long_pct: float | None = None
+    top_position_short_pct: float | None = None
+    top_position_ts_ms: int | None = None
+    top_account_long_short_ratio: float | None = None
+    global_ls_ts_ms: int | None = None
+    whale_long_qty: float | None = None
+    whale_short_qty: float | None = None
+    whale_long_count: int | None = None
+    whale_short_count: int | None = None
+    whale_long_avg_price: float | None = None
+    whale_short_avg_price: float | None = None
+    whale_long_profit_count: int | None = None
+    whale_short_profit_count: int | None = None
+    smart_money_ls_ratio: float | None = None
+    smart_money_update_ts_ms: int | None = None
+    smart_money_net_1h_usd: float | None = None
+    smart_money_net_24h_usd: float | None = None
+    whale_long_oi_share_pct: float | None = None
+    whale_sample_mode: str = "binance_top_pos_oi_est"
+    liq_window_minutes: int = 5
+    liq_covered_minutes: int | None = None
+    liq_long_usd: float | None = None
+    liq_short_usd: float | None = None
+    low_30d: float | None = None
+    high_30d: float | None = None
+    daily_upper_wick_pct: float | None = None
     extra_signals: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
@@ -74,6 +104,7 @@ class TriggerEvent:
     anomalies: list[AnomalyHit]
     triggered_at: datetime = field(default_factory=utc_now)
     event_id: str = field(default_factory=lambda: uuid4().hex[:12])
+    priority: str = "P2"  # P0 (critical risk) | P1 (pivot warning) | P2 (normal)
     extra_context: dict[str, Any] = field(default_factory=dict)
 
     @property
@@ -138,6 +169,7 @@ class AlertDecision:
     alert_sent: bool
     status: str
     reason: str
+    priority: str = "P2"
     decided_at: datetime = field(default_factory=utc_now)
     message_preview: str | None = None
 
