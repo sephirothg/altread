@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -47,8 +48,14 @@ class BinanceFuturesClient(MarketDataClient):
         self._liquidation_stream = liquidation_stream
         # symbol -> (fetched_at_epoch, low_30d, high_30d, daily_upper_wick_pct)
         self._daily_ctx_cache: dict[str, tuple[float, float | None, float | None, float | None]] = {}
+        # Batch caches for all-symbol Binance endpoints (cuts 24 calls/min -> 2 calls/min to prevent HTTP 429)
+        self._batch_lock = threading.Lock()
+        self._all_tickers_cache: tuple[float, dict[str, dict[str, Any]]] | None = None
+        self._all_premium_cache: tuple[float, dict[str, dict[str, Any]]] | None = None
+        # 5m ratio & smart-money TTL cache (120s — 5m Binance ratios only update every 300s)
+        self._ratio_cache: dict[tuple[str, str], tuple[float, Any]] = {}
         self._optional_timeout = min(float(config.timeout_seconds), 5.0)
-        self._fetch_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="binance-opt")
+        self._fetch_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="binance-opt")
 
     def _safe_daily_context(self, symbol: str) -> tuple[float | None, float | None, float | None]:
         """Fetch 30-day low/high and current daily upper-wick %, cached for 30 minutes."""
@@ -109,8 +116,68 @@ class BinanceFuturesClient(MarketDataClient):
             raise MarketDataError(
                 f"Binance HTTP {exc.code} for {path} ({params}): {body}"
             ) from exc
-        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
+        except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as exc:
             raise MarketDataError(f"Binance request failed for {path} ({params}): {exc}") from exc
+
+    def _get_batch_ticker(self, symbol: str) -> dict[str, Any]:
+        """Return 24h ticker from a 30s-cached all-symbols batch fetch (fallback to single symbol)."""
+        now = time.monotonic()
+        with self._batch_lock:
+            if self._all_tickers_cache is None or (now - self._all_tickers_cache[0]) >= 30.0:
+                try:
+                    raw = self._get_json("/fapi/v1/ticker/24hr")
+                    if isinstance(raw, list):
+                        by_sym = {
+                            str(item.get("symbol", "")).upper(): item
+                            for item in raw
+                            if isinstance(item, dict) and item.get("symbol")
+                        }
+                        if by_sym:
+                            self._all_tickers_cache = (now, by_sym)
+                except MarketDataError:
+                    pass
+            cached = self._all_tickers_cache
+        if cached is not None and symbol.upper() in cached[1]:
+            return cached[1][symbol.upper()]
+        return self._get_json("/fapi/v1/ticker/24hr", {"symbol": symbol})
+
+    def _get_batch_premium(self, symbol: str) -> dict[str, Any] | None:
+        """Return premiumIndex from a 30s-cached all-symbols batch fetch."""
+        now = time.monotonic()
+        with self._batch_lock:
+            if self._all_premium_cache is None or (now - self._all_premium_cache[0]) >= 30.0:
+                try:
+                    raw = self._get_json("/fapi/v1/premiumIndex", timeout=self._optional_timeout)
+                    if isinstance(raw, list):
+                        by_sym = {
+                            str(item.get("symbol", "")).upper(): item
+                            for item in raw
+                            if isinstance(item, dict) and item.get("symbol")
+                        }
+                        if by_sym:
+                            self._all_premium_cache = (now, by_sym)
+                except MarketDataError:
+                    pass
+            cached = self._all_premium_cache
+        if cached is not None and symbol.upper() in cached[1]:
+            return cached[1][symbol.upper()]
+        return self._safe_optional("/fapi/v1/premiumIndex", {"symbol": symbol}, "premium_index")
+
+    def _cached_optional(
+        self,
+        cache_key: tuple[str, str],
+        ttl_seconds: float,
+        fetcher: Any,
+    ) -> Any:
+        now = time.monotonic()
+        cached = self._ratio_cache.get(cache_key)
+        if cached is not None and (now - cached[0]) < ttl_seconds:
+            return cached[1]
+        val = fetcher()
+        if val is not None:
+            self._ratio_cache[cache_key] = (now, val)
+            return val
+        return cached[1] if cached is not None else None
 
     def _safe_optional(self, path: str, params: dict[str, Any], label: str) -> Any | None:
         try:
@@ -183,13 +250,11 @@ class BinanceFuturesClient(MarketDataClient):
         symbol = coin.binance_symbol
         period = self.config.ls_ratio_period
 
-        f_ticker = self._fetch_pool.submit(self._get_json, "/fapi/v1/ticker/24hr", {"symbol": symbol})
-        f_oi = self._fetch_pool.submit(self._get_json, "/fapi/v1/openInterest", {"symbol": symbol})
-        ticker = f_ticker.result()
-        oi_data = f_oi.result()
+        ticker = self._get_batch_ticker(symbol)
+        oi_data = self._get_json("/fapi/v1/openInterest", {"symbol": symbol})
+        premium = self._get_batch_premium(symbol)
 
-        # Optional metrics fetched concurrently with capped timeout so slow/SSL-stalled endpoints
-        # cannot stall the 60s poll loop.
+        # Optional 5m ratio & smart-money metrics cached for 120s to avoid Binance HTTP 429 bursts.
         f_klines = self._fetch_pool.submit(
             self._safe_optional,
             "/fapi/v1/klines",
@@ -197,38 +262,54 @@ class BinanceFuturesClient(MarketDataClient):
             "klines_1m",
         )
         f_gls = self._fetch_pool.submit(
-            self._safe_optional,
-            "/futures/data/globalLongShortAccountRatio",
-            {"symbol": symbol, "period": period, "limit": 1},
-            "global_ls_ratio",
+            self._cached_optional,
+            (symbol, "gls"),
+            120.0,
+            lambda: self._safe_optional(
+                "/futures/data/globalLongShortAccountRatio",
+                {"symbol": symbol, "period": period, "limit": 1},
+                "global_ls_ratio",
+            ),
         )
         f_tls = self._fetch_pool.submit(
-            self._safe_optional,
-            "/futures/data/topLongShortPositionRatio",
-            {"symbol": symbol, "period": period, "limit": 1},
-            "top_trader_ls_ratio",
+            self._cached_optional,
+            (symbol, "tls"),
+            120.0,
+            lambda: self._safe_optional(
+                "/futures/data/topLongShortPositionRatio",
+                {"symbol": symbol, "period": period, "limit": 1},
+                "top_trader_ls_ratio",
+            ),
         )
         f_tals = self._fetch_pool.submit(
-            self._safe_optional,
-            "/futures/data/topLongShortAccountRatio",
-            {"symbol": symbol, "period": period, "limit": 1},
-            "top_trader_account_ls_ratio",
+            self._cached_optional,
+            (symbol, "tals"),
+            120.0,
+            lambda: self._safe_optional(
+                "/futures/data/topLongShortAccountRatio",
+                {"symbol": symbol, "period": period, "limit": 1},
+                "top_trader_account_ls_ratio",
+            ),
         )
         f_tkr = self._fetch_pool.submit(
-            self._safe_optional,
-            "/futures/data/takerlongshortRatio",
-            {"symbol": symbol, "period": period, "limit": 1},
-            "taker_buy_sell_ratio",
+            self._cached_optional,
+            (symbol, "tkr"),
+            120.0,
+            lambda: self._safe_optional(
+                "/futures/data/takerlongshortRatio",
+                {"symbol": symbol, "period": period, "limit": 1},
+                "taker_buy_sell_ratio",
+            ),
         )
-        f_prem = self._fetch_pool.submit(
-            self._safe_optional,
-            "/fapi/v1/premiumIndex",
-            {"symbol": symbol},
-            "premium_index",
+        f_sm = self._fetch_pool.submit(
+            self._cached_optional, (symbol, "sm"), 120.0, lambda: self._safe_smart_money(symbol)
         )
-        f_sm = self._fetch_pool.submit(self._safe_smart_money, symbol)
-        f_sm1h = self._fetch_pool.submit(self._safe_smart_money_stats, symbol, "1h")
-        f_sm24h = self._fetch_pool.submit(self._safe_smart_money_stats, symbol, "24h")
+        f_sm1h = self._fetch_pool.submit(
+            self._cached_optional, (symbol, "sm1h"), 120.0, lambda: self._safe_smart_money_stats(symbol, "1h")
+        )
+        f_sm24h = self._fetch_pool.submit(
+            self._cached_optional, (symbol, "sm24h"), 180.0, lambda: self._safe_smart_money_stats(symbol, "24h")
+        )
         f_daily = self._fetch_pool.submit(self._safe_daily_context, symbol)
 
         klines = f_klines.result()
@@ -236,7 +317,6 @@ class BinanceFuturesClient(MarketDataClient):
         top_ls = f_tls.result()
         top_acct_ls = f_tals.result()
         taker_ls = f_tkr.result()
-        premium = f_prem.result()
         smart_money = f_sm.result()
         sm_net_1h = f_sm1h.result()
         sm_net_24h = f_sm24h.result()

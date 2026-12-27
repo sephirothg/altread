@@ -35,9 +35,10 @@ class AnomalyDetector:
         self.risk_scorer = risk_scorer or RiskScorer()
         self.launch_scorer = launch_scorer or LaunchScorer()
         self._history: dict[str, deque[MarketSnapshot]] = {}
-        # Tracks last emitted pure-P1 state per symbol so an unchanged 1h rolling window
-        # (e.g. a single past on-chain transfer) does not re-broadcast every 15 minutes.
+        # Tracks last emitted pure-P0 and pure-P1 states per symbol so an unchanged 1h rolling window
+        # (e.g. a single past on-chain transfer) does not re-broadcast every 10-15 minutes.
         # symbol -> (score, frozenset(factor_codes), realized_1h_usd, timestamp_sec)
+        self._last_p0_state: dict[str, tuple[int, frozenset[str], float, float]] = {}
         self._last_p1_state: dict[str, tuple[int, frozenset[str], float, float]] = {}
         # Tracks last emitted launch stage per symbol: symbol -> (stage, score, timestamp_sec)
         self._last_launch_state: dict[str, tuple[str, int, float]] = {}
@@ -76,28 +77,41 @@ class AnomalyDetector:
                 anomalies.append(hit)
 
         risk = self.risk_scorer.evaluate(snapshot, prior_snapshots, effective_thresholds)
+        onchain_sig = snapshot.extra_signals.get("onchain_flow")
+        r1_usd = (
+            float(onchain_sig.get("realized_1h_usd", onchain_sig.get("cex_inflow_usd") or 0.0))
+            if isinstance(onchain_sig, dict)
+            else 0.0
+        )
+        curr_codes = frozenset(f.code for f in risk.factors)
+        now_s = snapshot.timestamp.timestamp()
+
         if risk.tier == "P0":
-            anomalies.append(
-                AnomalyHit(
-                    rule_name="risk_critical",
-                    metric="composite_risk_score",
-                    current_value=float(risk.score),
-                    baseline_value=0.0,
-                    threshold=float(self.risk_scorer.p0_score_threshold),
-                    severity="high",
-                    description=f"P0 risk score {risk.score}: {risk.summary_zh}",
-                    metadata=risk.to_dict(),
+            prev_p0 = self._last_p0_state.get(coin.symbol)
+            is_fresh_p0 = (
+                bool(anomalies)
+                or prev_p0 is None
+                or (now_s - prev_p0[3]) >= 3600.0
+                or risk.score > prev_p0[0]
+                or bool(curr_codes - prev_p0[1])
+                or (r1_usd - prev_p0[2]) >= 50_000.0
+            )
+            if is_fresh_p0:
+                self._last_p0_state[coin.symbol] = (risk.score, curr_codes, r1_usd, now_s)
+                anomalies.append(
+                    AnomalyHit(
+                        rule_name="risk_critical",
+                        metric="composite_risk_score",
+                        current_value=float(risk.score),
+                        baseline_value=0.0,
+                        threshold=float(self.risk_scorer.p0_score_threshold),
+                        severity="high",
+                        description=f"P0 risk score {risk.score}: {risk.summary_zh}",
+                        metadata=risk.to_dict(),
+                    )
                 )
-            )
         elif risk.tier == "P1":
-            onchain_sig = snapshot.extra_signals.get("onchain_flow")
-            r1_usd = (
-                float(onchain_sig.get("realized_1h_usd", onchain_sig.get("cex_inflow_usd") or 0.0))
-                if isinstance(onchain_sig, dict)
-                else 0.0
-            )
-            curr_codes = frozenset(f.code for f in risk.factors)
-            now_s = snapshot.timestamp.timestamp()
+            self._last_p0_state.pop(coin.symbol, None)
             prev_p1 = self._last_p1_state.get(coin.symbol)
             is_fresh_p1 = (
                 bool(anomalies)
@@ -122,10 +136,12 @@ class AnomalyDetector:
                     )
                 )
         else:
-            # Clear P1 dedup state once risk cools back to P2
+            # Clear P0/P1 dedup state once risk cools back to P2
+            self._last_p0_state.pop(coin.symbol, None)
             self._last_p1_state.pop(coin.symbol, None)
 
         risk_dict = risk.to_dict()
+        snapshot.extra_signals["risk_assessment"] = risk_dict
         launch = self.launch_scorer.evaluate(
             snapshot,
             prior_snapshots,

@@ -25,7 +25,7 @@ from layer2 import (
     OllamaClient,
     build_placeholder_sources,
 )
-from layer3 import Layer3AlertManager, TelegramOnDemandBot
+from layer3 import Layer3AlertManager, PaperTradingSimulator, SimulatedTrade, TelegramOnDemandBot
 from utils.logging_config import setup_logging
 from utils.extension_hooks import CoinMetadataContextHook
 from utils.pipeline import MonitorPipeline
@@ -86,14 +86,40 @@ def build_runtime(
         async_dispatch=async_dispatch,
     )
 
+    paper_sim: PaperTradingSimulator | None = None
+    if not use_mock:
+        def _notify_paper_trade(trade: SimulatedTrade) -> None:
+            if config.dry_run or layer3.telegram_channel is None:
+                return
+            # Respect Beijing quiet hours for non-urgent fills (always allow EXIT escapes)
+            if trade.action != "EXIT" and layer3.is_quiet_hours():
+                return
+            icon = "🟢" if trade.action.startswith("ADD") else ("🚨" if trade.action == "EXIT" else "🟡")
+            pnl_s = f"\n• 本笔实现盈亏：{trade.realized_pnl_usd:+,.0f}U" if trade.realized_pnl_usd else ""
+            msg = (
+                f"{icon} 【1x 模拟实盘 · {trade.symbol} {trade.action}】\n"
+                f"• 成交：${trade.notional_usd:,.0f} @ ${trade.price:.6g}（手续费 ${trade.fee_usd:,.1f}）{pnl_s}\n"
+                f"• 理由：{trade.reason_zh}\n"
+                f"• 调仓后净值：${trade.nav_after_usd:,.0f} ｜ 可用现金：${trade.cash_after_usd:,.0f}（发 /sim 看完整账本）"
+            )
+            layer3.telegram_channel.send(trade.symbol, msg)
+
+        paper_sim = PaperTradingSimulator(
+            initial_per_coin_usd=50_000.0,
+            initial_cash_usd=600_000.0,
+            on_trade=_notify_paper_trade,
+        )
+
     poller = Layer1Poller(
         config=config.layer1,
         market_client=market_client,
         watchlist_path=config.watchlist_path,
         hooks=l1_hooks,
         on_trigger=pipeline.handle_trigger,
+        on_snapshot=paper_sim.on_snapshot if paper_sim is not None else None,
         dry_run=config.dry_run,
     )
+    poller.paper_trader = paper_sim  # type: ignore[attr-defined]
     return poller, pipeline
 
 
@@ -198,6 +224,7 @@ def main(argv: list[str] | None = None) -> int:
             channel=pipeline.layer3_manager.telegram_channel,
             poller=poller,
             alert_manager=pipeline.layer3_manager,
+            paper_trader=getattr(poller, "paper_trader", None),
         )
         tg_bot.start()
 

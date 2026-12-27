@@ -19,6 +19,7 @@ from utils.models import TriggerEvent
 logger = logging.getLogger(__name__)
 
 TriggerCallback = Callable[[TriggerEvent], Any]
+SnapshotCallback = Callable[[CoinConfig, Any, TriggerEvent | None], Any]
 WatchlistLoader = Callable[[], list[CoinConfig]]
 
 
@@ -39,6 +40,7 @@ class Layer1Poller:
         detector: AnomalyDetector | None = None,
         hooks: Layer1HookRegistry | None = None,
         on_trigger: TriggerCallback | None = None,
+        on_snapshot: SnapshotCallback | None = None,
         dry_run: bool = False,
     ) -> None:
         if watchlist_loader is None and watchlist_path is None:
@@ -57,6 +59,7 @@ class Layer1Poller:
             if custom_rule not in self.detector.rules:
                 self.detector.add_rule(custom_rule)
         self.on_trigger = on_trigger
+        self.on_snapshot = on_snapshot
         self.dry_run = dry_run
 
     def _run_signal_providers(self, coin: CoinConfig, snapshot: Any) -> None:
@@ -99,7 +102,7 @@ class Layer1Poller:
             return coin, snap
 
         if len(coins) > 1:
-            with ThreadPoolExecutor(max_workers=min(4, len(coins))) as pool:
+            with ThreadPoolExecutor(max_workers=min(3, len(coins))) as pool:
                 fetched_pairs = list(pool.map(_fetch_coin, coins))
         else:
             fetched_pairs = [_fetch_coin(c) for c in coins]
@@ -124,6 +127,14 @@ class Layer1Poller:
             )
 
             event = self.detector.evaluate(coin, snapshot)
+            if self.on_snapshot is not None:
+                try:
+                    self.on_snapshot(coin, snapshot, event)
+                except Exception:
+                    logger.exception(
+                        "Snapshot callback failed for %s",
+                        coin.symbol,
+                    )
             if event is None:
                 continue
 

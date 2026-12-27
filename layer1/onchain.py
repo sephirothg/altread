@@ -1014,10 +1014,10 @@ class OnChainAnomalyRule(AnomalyRule):
         chain = str(sig.get("chain", "")).upper()
         usd_floor = self.config.large_transfer_usd_floor
 
-        # Priority 1A: 1h Realized cash-out to CEX or DEX LP pool
+        # Priority 1A: 1h Realized cash-out to CEX or DEX LP pool (hard USD floor prevents micro-cap $14k noise)
         in_pct = float(sig.get("realized_1h_pct", sig.get("cex_inflow_pct") or 0.0))
         in_usd = float(sig.get("realized_1h_usd", sig.get("cex_inflow_usd") or 0.0))
-        if (in_pct >= self.config.cex_flow_supply_pct or in_usd >= usd_floor) and self._crossed_new_step(
+        if (in_usd >= usd_floor or (in_pct >= self.config.cex_flow_supply_pct and in_usd >= usd_floor * 0.5)) and in_usd >= usd_floor and self._crossed_new_step(
             coin.symbol, "realized_1h", in_usd, usd_floor
         ):
             dex_usd = float(sig.get("dex_sell_1h_usd") or 0.0)

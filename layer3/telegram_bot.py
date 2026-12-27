@@ -38,7 +38,8 @@ _BOT_COMMANDS: tuple[tuple[str, str], ...] = (
     ("s", "查询任意币种实时数据，例如 /s cati 或 /cati"),
     ("list", "查看当前观察名单全部币种概况"),
     ("onchain", "查看全部观察币 1h/24h 链上分列总览(已变现/换地址/吸筹)"),
-    ("risk", "扫描观察名单的五维风险评分(P0/P1/P2)"),
+    ("risk", "扫描观察名单的七维风险评分(P0/P1/P2)"),
+    ("sim", "查看 1x 永续模拟实盘账本/仓位/盈亏/调仓记录"),
     ("subscribe", "订阅本对话/群组接收实时异动警报"),
     ("unsubscribe", "取消本对话/群组的实时警报推送"),
     ("myid", "查看当前对话或群组的 Chat ID"),
@@ -55,11 +56,14 @@ class TelegramOnDemandBot:
         channel: TelegramAlertChannel,
         poller: Layer1Poller,
         alert_manager: Layer3AlertManager,
+        *,
+        paper_trader: Any | None = None,
     ) -> None:
         self.config = config
         self.channel = channel
         self.poller = poller
         self.alert_manager = alert_manager
+        self.paper_trader = paper_trader
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
         self._offset: int | None = None
@@ -485,7 +489,7 @@ class TelegramOnDemandBot:
                 return "请指定币种，例如：`/s cati` 或直接发 `/cati`", None
             return self._cmd_query_symbol_rich(args[0])
 
-        if cmd not in {"start", "help", "subscribe", "unsubscribe", "list", "watch", "watchlist", "risk", "onchain", "chain", "oc"} and _SYMBOL_RE.match(cmd):
+        if cmd not in {"start", "help", "subscribe", "unsubscribe", "list", "watch", "watchlist", "risk", "onchain", "chain", "oc", "sim", "portfolio", "pnl"} and _SYMBOL_RE.match(cmd):
             return self._cmd_query_symbol_rich(cmd)
 
         return self.handle_message(cid, text, chat_title=chat_title, chat_type=chat_type), None
@@ -553,6 +557,11 @@ class TelegramOnDemandBot:
 
         if cmd in {"onchain", "chain", "oc"}:
             return self._cmd_onchain()
+
+        if cmd in {"sim", "portfolio", "pnl"}:
+            if self.paper_trader is None:
+                return "当前未启用 1x 永续模拟实盘模块。"
+            return self.paper_trader.format_telegram_report()
 
         if cmd in {"s", "status", "check", "q"}:
             if not args:

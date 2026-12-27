@@ -95,7 +95,8 @@ class RiskScorer:
             r24_usd = float(onchain.get("realized_24h_live_usd") or 0.0)
             split_n = int(onchain.get("max_split_recipients") or 0)
             split_pct = float(onchain.get("max_split_pct") or 0.0)
-            if in_pct >= 0.20 or in_usd >= 150_000.0:
+            split_usd = float(onchain.get("max_split_usd") or 0.0)
+            if in_usd >= 150_000.0 or (in_pct >= 0.20 and in_usd >= 50_000.0):
                 factors.append(
                     RiskFactorHit(
                         code="onchain_cex_inflow",
@@ -122,7 +123,7 @@ class RiskScorer:
                         detail=f"24h cumulative realized outflow ~${r24_usd:,.0f}",
                     )
                 )
-            elif split_n >= 3 and split_pct >= 0.25 and (price_mult_30d is None or price_mult_30d >= 1.8):
+            elif split_n >= 3 and split_pct >= 0.25 and (split_usd == 0.0 or split_usd >= 50_000.0) and (price_mult_30d is None or price_mult_30d >= 1.8):
                 factors.append(
                     RiskFactorHit(
                         code="onchain_split",
