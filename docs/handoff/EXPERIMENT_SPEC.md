@@ -17,7 +17,9 @@ This continuous live simulation evaluates how well our 3-layer monitoring signal
   * **Seed Inventory**: `$50,000 USDT` 1x long per coin × 12 coins = **`$600,000` deployed** (seeded at 2026-12-26 21:56–21:58 UTC+8 live prices).
   * **Cash Reserve**: **`$600,000 USDT`** available to scale into high-conviction breakouts and pullback retests.
   * **Starting Equity (NAV)**: **`$1,200,000 USDT`**.
-* **Position Risk Cap**: Maximum `$180,000` cost basis per single coin (allows pressing 3–4 concurrent high-conviction trends simultaneously without single-name concentration blowup).
+* **Position Risk Cap & Concentration Guard**:
+  * Maximum `$180,000` cost basis per single coin (allows pressing 3–4 concurrent high-conviction trends without single-name concentration blowup).
+  * **Single-Coin NAV Rebalance (`max_single_coin_nav_pct = 25.0%`)**: If a micro-cap surges 5x–20x into mid-cap territory so its live mark-to-market notional reaches `>= 25%` of total portfolio NAV with `>= +80%` unrealized gain, automatically harvests `25%` of the position back into cash (24h cooldown) to cap single-name concentration and 8h positive funding bleed.
 * **Execution Friction Model**:
   * Market probe / urgent exit fee: `0.04%` (taker).
   * Resting pullback limit-order fill fee: `0.02%` (maker).
@@ -52,13 +54,15 @@ This continuous live simulation evaluates how well our 3-layer monitoring signal
    * **Profitable P0** (`unrealized_pnl_pct >= +10%`): **85% `EXIT`** immediately (10m cooldown).
    * **Defensive P0** (flat/underwater, `score < 8`, no spot dump): **50% `TRIM`** with a **4-hour cooldown** (prevents repeated halving loops).
 2. **`P1` Pivot Warning** (4h cooldown):
-   * Cancels resting buy orders; trims **30%** if `unrealized_pnl_pct >= +25%` (or `>= +15%` with `realized_1h_usd >= $150k`).
+   * Cancels resting buy orders; trims **30%** if `unrealized_pnl_pct >= +25%` (or `>= +15%` with `realized_1h_usd >= adaptive.onchain_1h_severe_usd`).
 3. **Cycle Milestones** (`milestone_cycle_multiple` / `milestone_90d_high`, 24h cooldown):
    * Harvests **20%** into liquidity when `unrealized_pnl_pct >= +50%`.
 4. **Trailing High-Water-Mark Profit Lock** (protects multi-baggers even when Binance & external spot stay synced):
-   * **Tier 1**: Peak gain `>= +60%` AND drawdown from peak `<= -22%` AND weakening tape (`risk.score >= 2` OR `regime_4h == "bearish"` OR `sm_1h <= -$50k`) -> **50% `TRIM`**.
+   * **Tier 1**: Peak gain `>= +60%` AND drawdown from peak `<= -22%` AND weakening tape (`risk.score >= 2` OR `regime_4h == "bearish"` OR `sm_1h <= -(adaptive.sm_outflow_1h_usd * 0.5)`) -> **50% `TRIM`**.
    * **Tier 2**: Peak gain `>= +120%` AND drawdown from peak `<= -28%` -> **80% `EXIT`**.
-5. **Funding-Bleed Advisory**:
+5. **Single-Coin Concentration Rebalance** (24h cooldown):
+   * When a surging position reaches `>= 25%` of total portfolio NAV while `unrealized_pnl_pct >= +80%`, automatically trims **25%** into cash.
+6. **Funding-Bleed Advisory**:
    * Surfaces a warning in `/sim` whenever a flat position (`abs(unrealized_pnl_pct) < 10%`) has accumulated `<= -$1,500` in positive funding drain.
 
 ---

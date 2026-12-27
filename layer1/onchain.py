@@ -38,6 +38,7 @@ from typing import Any
 
 from config.settings import Layer1Thresholds, OnChainConfig
 from config.watchlist import CoinConfig
+from layer1.adaptive import compute_adaptive_thresholds
 from layer1.extensions import AnomalyRule, SignalProvider
 from utils.models import AnomalyHit, MarketSnapshot
 
@@ -808,12 +809,15 @@ class OnChainSignalProvider(SignalProvider):
             )
 
         # Preserve all top-level backward-compatible keys (populated from live 1h window!)
+        fdv_usd = round(total_supply * price, 2) if (total_supply > 0 and price > 0) else 0.0
         payload: dict[str, Any] = {
             "chain": chain,
             "updated_at": now,
             "is_fresh_poll": is_fresh_poll,
             "new_tx_count": new_tx_count,
             "watched_count": len(watched),
+            "total_supply": total_supply,
+            "fdv_usd": fdv_usd,
             "status_1h": status_1h,
             "note_1h": note_1h,
             # Realized (CEX + DEX LP) — backwards compatible keys + new realized_* keys
@@ -1012,12 +1016,17 @@ class OnChainAnomalyRule(AnomalyRule):
             return None
 
         chain = str(sig.get("chain", "")).upper()
-        usd_floor = self.config.large_transfer_usd_floor
+        adaptive = compute_adaptive_thresholds(
+            snapshot,
+            coin,
+            onchain_usd_floor=self.config.large_transfer_usd_floor,
+        )
+        usd_floor = adaptive.onchain_1h_early_usd
 
-        # Priority 1A: 1h Realized cash-out to CEX or DEX LP pool (hard USD floor prevents micro-cap $14k noise)
+        # Priority 1A: 1h Realized cash-out to CEX or DEX LP pool (hard USD floor prevents micro-cap dust noise)
         in_pct = float(sig.get("realized_1h_pct", sig.get("cex_inflow_pct") or 0.0))
         in_usd = float(sig.get("realized_1h_usd", sig.get("cex_inflow_usd") or 0.0))
-        if (in_usd >= usd_floor or (in_pct >= self.config.cex_flow_supply_pct and in_usd >= usd_floor * 0.5)) and in_usd >= usd_floor and self._crossed_new_step(
+        if in_usd >= usd_floor and self._crossed_new_step(
             coin.symbol, "realized_1h", in_usd, usd_floor
         ):
             dex_usd = float(sig.get("dex_sell_1h_usd") or 0.0)
@@ -1042,13 +1051,14 @@ class OnChainAnomalyRule(AnomalyRule):
                 },
             )
 
-        # Priority 1B: 24h Cumulative ant-moving realized cash-out (e.g., many small CEX/DEX dumps)
+        # Priority 1B: 24h Cumulative ant-moving realized cash-out (FDV-adaptive & capped)
         r24_usd = float(sig.get("realized_24h_live_usd") or 0.0)
         r24_pct = float(sig.get("realized_24h_live_pct") or 0.0)
-        r24_floor = max(usd_floor * 3.0, 150_000.0)
-        if (r24_usd >= r24_floor or r24_pct >= self.config.cex_flow_supply_pct * 2.5) and self._crossed_new_step(
-            coin.symbol, "realized_24h", r24_usd, r24_floor
-        ):
+        r24_floor = adaptive.onchain_24h_usd
+        if (
+            r24_usd >= r24_floor
+            or (r24_pct >= self.config.cex_flow_supply_pct * 2.5 and r24_usd >= usd_floor)
+        ) and self._crossed_new_step(coin.symbol, "realized_24h", r24_usd, r24_floor):
             return AnomalyHit(
                 rule_name="onchain_cex_inflow",
                 metric="onchain_realized_24h_usd",
@@ -1068,13 +1078,13 @@ class OnChainAnomalyRule(AnomalyRule):
                 },
             )
 
-        # Priority 2: 1-to-many fan-out split to multiple external wallets
+        # Priority 2: 1-to-many fan-out split to multiple external wallets (respects $50k floor when USD known)
         split_n = int(sig.get("max_split_recipients") or 0)
         split_pct = float(sig.get("max_split_pct") or 0.0)
         split_usd = float(sig.get("max_split_usd") or 0.0)
         if (
             split_n >= self.config.split_min_recipients
-            and (split_pct >= self.config.large_transfer_supply_pct or split_usd >= usd_floor)
+            and (split_usd >= usd_floor or (split_pct >= self.config.large_transfer_supply_pct and (split_usd == 0.0 or split_usd >= usd_floor)))
             and self._crossed_new_step(coin.symbol, "split_1h", max(split_usd, usd_floor), usd_floor)
         ):
             return AnomalyHit(
@@ -1097,12 +1107,13 @@ class OnChainAnomalyRule(AnomalyRule):
                 },
             )
 
-        # Priority 3: Exchange withdrawal / external accumulation
+        # Priority 3: Exchange withdrawal / external accumulation (respects $50k floor when USD known)
         out_pct = float(sig.get("cex_outflow_pct") or 0.0)
         out_usd = float(sig.get("cex_outflow_usd") or 0.0)
-        if (out_pct >= self.config.cex_flow_supply_pct or out_usd >= usd_floor) and self._crossed_new_step(
-            coin.symbol, "cex_outflow_1h", out_usd, usd_floor
-        ):
+        if (
+            out_usd >= usd_floor
+            or (out_pct >= self.config.cex_flow_supply_pct and (out_usd == 0.0 or out_usd >= usd_floor))
+        ) and self._crossed_new_step(coin.symbol, "cex_outflow_1h", max(out_usd, usd_floor), usd_floor):
             return AnomalyHit(
                 rule_name="onchain_cex_outflow",
                 metric="onchain_cex_outflow_usd",

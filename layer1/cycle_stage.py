@@ -27,6 +27,7 @@ from typing import Any
 
 from config.settings import Layer1Thresholds
 from config.watchlist import CoinConfig
+from layer1.adaptive import compute_adaptive_thresholds
 from layer1.extensions import AnomalyRule, SignalProvider
 from utils.models import AnomalyHit, MarketSnapshot
 
@@ -148,9 +149,19 @@ def _next_milestone(
     price: float,
     low_90d: float | None,
     high_90d: float | None,
+    *,
+    high_30d: float | None = None,
+    high_7d: float | None = None,
 ) -> tuple[float | None, str]:
-    """Compute the nearest meaningful upside milestone above current price."""
+    """Compute the nearest meaningful upside milestone above current price.
+
+    Handles both early-cycle bases (3x/5x/8x/10x off 90d low + 90d high) AND
+    multi-wave extensions after a micro-cap has already surged >=5x into mid-cap
+    territory (30d/7d consolidation breakouts & 1.25x/1.50x wave extensions).
+    """
     candidates: list[tuple[float, str]] = []
+    if high_30d and high_30d > price * 1.03 and (not high_90d or high_30d < high_90d * 0.97):
+        candidates.append((high_30d, "30日波段前高阻力位"))
     if high_90d and high_90d > price * 1.03:
         candidates.append((high_90d, "90日前高阻力位"))
     if low_90d and low_90d > 0:
@@ -158,6 +169,14 @@ def _next_milestone(
             lvl = low_90d * mult
             if lvl > price * 1.05:
                 candidates.append((lvl, f"90日低点 {label}"))
+    if not candidates and price > 0:
+        # Post-10x / price-discovery multi-wave extension targets anchored to recent structure
+        anchor = max(x for x in (high_90d or 0.0, high_30d or 0.0, high_7d or 0.0, price) if x > 0)
+        for ext, lbl in ((1.25, "高位波段+25%拓展位"), (1.50, "高位波段+50%拓展位")):
+            lvl = anchor * ext
+            if lvl > price * 1.05:
+                candidates.append((lvl, lbl))
+                break
     if not candidates:
         return None, "已处高位拓展区（关注分批止盈）"
     candidates.sort(key=lambda x: x[0])
@@ -241,12 +260,14 @@ def classify_cycle_stage(
     *,
     microstructure: dict[str, Any] | None = None,
     risk: dict[str, Any] | None = None,
+    coin: CoinConfig | None = None,
 ) -> CycleStageAssessment:
     """Deterministically classify any coin's cycle stage and large-capital playbook."""
     ms = microstructure or snapshot.extra_signals.get("microstructure") or {}
     risk = risk or {}
     onchain = snapshot.extra_signals.get("onchain_flow") or {}
     cx = snapshot.extra_signals.get("cross_exchange_spot") or {}
+    adaptive = compute_adaptive_thresholds(snapshot, coin)
 
     low_90d = cycle_ctx.low_90d if cycle_ctx else snapshot.low_30d
     high_90d = cycle_ctx.high_90d if cycle_ctx else snapshot.high_30d
@@ -327,7 +348,13 @@ def classify_cycle_stage(
             return base
         return base.rstrip("。") + "｜" + "；".join(notes) + "。"
 
-    next_px, next_lbl = _next_milestone(snapshot.price, low_90d, high_90d)
+    next_px, next_lbl = _next_milestone(
+        snapshot.price,
+        low_90d,
+        high_90d,
+        high_30d=snapshot.high_30d,
+        high_7d=ms.get("high_7d") if isinstance(ms, dict) else None,
+    )
     def_px, def_lbl = _defense_level(snapshot, low_90d)
     def_str = f"${def_px:.6g}" if def_px else "前低支撑"
     next_str = f"${next_px:.6g}" if next_px else "高位拓展区"
@@ -336,7 +363,11 @@ def classify_cycle_stage(
     if (
         risk_tier == "P0"
         or cx_prem >= 8.0
-        or (onchain_cex_in >= 50_000.0 and sm_1h is not None and sm_1h <= -50_000.0)
+        or (
+            onchain_cex_in >= adaptive.onchain_1h_early_usd
+            and sm_1h is not None
+            and sm_1h <= -(adaptive.sm_outflow_1h_usd * 0.5)
+        )
     ):
         base_action = (
             f"外部现货({cx_lead})已较币安合约大幅折价 {cx_prem:.1f}%，疑似外所先行集中砸盘而币安合约高位承压。"
@@ -441,9 +472,16 @@ def classify_cycle_stage(
     longs_not_deeply_trapped = l_pnl is None or l_pnl > -8.0
     longs_not_dwarfed = l_notional <= 0 or s_notional <= 0 or l_notional >= s_notional * 0.60
     real_inflow = (
-        (sm_24h is not None and sm_24h >= 100_000.0)
-        or (oi_7d is not None and oi_7d >= 25.0 and sm_24h is not None and sm_24h >= 50_000.0)
-        or (fr_pct <= -0.03 and cx_prem < 4.0 and sm_1h is not None and sm_1h >= 50_000.0 and sm_24h is not None and sm_24h >= 80_000.0)
+        (sm_24h is not None and sm_24h >= adaptive.sm_inflow_24h_usd)
+        or (oi_7d is not None and oi_7d >= 25.0 and sm_24h is not None and sm_24h >= adaptive.sm_inflow_24h_usd * 0.5)
+        or (
+            fr_pct <= -0.03
+            and cx_prem < 4.0
+            and sm_1h is not None
+            and sm_1h >= adaptive.sm_inflow_1h_usd
+            and sm_24h is not None
+            and sm_24h >= adaptive.sm_inflow_24h_usd * 0.8
+        )
     )
     if (
         regime_4h == "bullish"
@@ -567,6 +605,7 @@ class CycleStageSignalProvider(SignalProvider):
             snapshot,
             ctx,
             microstructure=snapshot.extra_signals.get("microstructure"),
+            coin=coin,
         )
         return assessment.to_dict()
 

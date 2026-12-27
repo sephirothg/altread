@@ -12,10 +12,11 @@
 
 * **Layer 1 (`layer1/`)**: 100% pure Python stdlib (zero LLM/`layer2` imports). Polls 12 watchlist coins every 60s (`median = 60.0s` live cadence), collecting:
   * Batch-cached Binance 24h tickers & funding/mark prices, 1m klines, Open Interest, 120s-cached 5m Global/Top/Taker ratios & Binance Smart Money whale samples, plus a live 5m Liquidation WebSocket stream;
-  * Staggered 5-bucket on-chain transfer tracking (`onchain_flow`, BSC via Alchemy RPC + TON via TonAPI, 4-bucket flow separation: `realized` / `redistributed` / `external_inflow` / `internal_shuffle`, `$50k` hard USD floor);
+  * Staggered 5-bucket on-chain transfer tracking (`onchain_flow`, BSC via Alchemy RPC + TON via TonAPI, 4-bucket flow separation: `realized` / `redistributed` / `external_inflow` / `internal_shuffle`, `$50k` hard USD floor, live `fdv_usd`);
   * Cross-exchange spot divergence (`cross_exchange_spot`: Binance Spot, Gate, Bitget, MEXC, KuCoin + DexScreener DEX pools, 90s cache, illiquid venue filtering);
-  * Multi-timeframe microstructure (`microstructure`: 4H EMA20/EMA50 regime & ribbon coil gap, 7-day volume wakeup & range breakout, 72h washout low, 15m shakeout V-recovery vs solid breakdown, 4h/12h OI & Global L/S shift);
-  * Universal cycle stage & milestone tracking (`cycle_stage`);
+  * Multi-timeframe microstructure (`microstructure`: 4H EMA20/EMA50 regime & ribbon coil gap, median 14-bar 4H ATR% clamped `[2.5%, 12.0%]`, 7-day volume wakeup & range breakout, 72h washout low, 15m shakeout V-recovery vs solid breakdown, 4h/12h OI & Global L/S shift);
+  * Continuous clamped adaptive threshold scaler (`layer1/adaptive.py`: scales USD & move thresholds smoothly by live `FDV`, `OI_USD`, and clamped median `ATR_4H` with both lower floors and hard upper caps — zero static market-cap tier tags, auto-upgrades if a micro-cap pumps 10x–50x into a mid-cap);
+  * Universal cycle stage & multi-wave milestone tracking (`cycle_stage`);
   * Composite 7-factor exit-risk scoring (`RiskScorer`: `P2 / P1 / P0`) and 0–100% launch confidence + 1x-spot entry planning (`LaunchScorer`: silent `BASE_WATCH`, push `PRE_LIFTOFF 70–84%` & `IGNITION 85–100%`).
 * **Layer 2 (`layer2/`)**: Triggered strictly on Layer 1 anomalies (offloaded to an async non-blocking background worker in live mode). Uses local Ollama (`qwen3.5:9b` on RTX 5080) + Binance official announcements (`BinanceSquareSource`). Enforces Chinese-only output, deterministic sentiment consistency guards, and neutral sideways noise suppression. `P0` critical risk bypasses Layer 2 via a deterministic fast-path.
 * **Layer 3 (`layer3/`)**: Telegram Bot delivery (plain-Chinese verdict with explicit `⚡ 触发数值` trigger values + 2x Retina dark-mode HTML-to-PNG card rendered via local headless Chrome/Edge with automatic 15-card disk pruning), tiered cooldowns (`P0 10m / P1 15m / P2 30m`), Beijing quiet hours (`00:00–09:00 UTC+8`: P0 only), interactive on-demand commands (`/list`, `/risk`, `/onchain`, `/sim`, `/<symbol>`), and the live **1x Perpetual Paper-Trading Simulator** (`layer3/paper_trader.py`).
@@ -33,7 +34,7 @@
 ## 3. Essential Commands & Runtime Paths
 
 * **Python Interpreter (Windows)**: `C:\Users\Sephi\AppData\Local\Python\bin\python.exe` (Python 3.14.7)
-* **Run Full Unit & Contract Test Suite (72 tests, ~0.2s)**:
+* **Run Full Unit & Contract Test Suite (78 tests, ~0.2s)**:
   ```powershell
   & "C:\Users\Sephi\AppData\Local\Python\bin\python.exe" -m unittest discover -s tests -q
   ```

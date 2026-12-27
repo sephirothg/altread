@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any
 
 from config.watchlist import CoinConfig
+from layer1.adaptive import compute_adaptive_thresholds
 from utils.models import MarketSnapshot, TriggerEvent, utc_now
 
 logger = logging.getLogger(__name__)
@@ -47,6 +48,7 @@ class PerpPosition:
     last_add_ts: float = 0.0
     last_trim_ts: float = 0.0
     last_milestone_trim_ts: float = 0.0
+    last_concentration_trim_ts: float = 0.0
     trail_t1_done: bool = False
     trail_t2_done: bool = False
     seeded: bool = False
@@ -103,6 +105,7 @@ class PerpPosition:
             last_add_ts=float(data.get("last_add_ts", 0.0)),
             last_trim_ts=float(data.get("last_trim_ts", 0.0)),
             last_milestone_trim_ts=float(data.get("last_milestone_trim_ts", 0.0)),
+            last_concentration_trim_ts=float(data.get("last_concentration_trim_ts", 0.0)),
             trail_t1_done=bool(data.get("trail_t1_done", False)),
             trail_t2_done=bool(data.get("trail_t2_done", False)),
             seeded=bool(data.get("seeded", False)),
@@ -172,6 +175,7 @@ class PaperTradingSimulator:
         initial_per_coin_usd: float = 50_000.0,
         initial_cash_usd: float = 600_000.0,
         max_cost_per_coin_usd: float = 180_000.0,
+        max_single_coin_nav_pct: float = 25.0,
         taker_fee_rate: float = 0.0004,
         maker_fee_rate: float = 0.0002,
         state_path: Path | None = Path("data/paper_portfolio.json"),
@@ -181,6 +185,7 @@ class PaperTradingSimulator:
         self.initial_per_coin_usd = initial_per_coin_usd
         self.initial_cash_usd = initial_cash_usd
         self.max_cost_per_coin_usd = max_cost_per_coin_usd
+        self.max_single_coin_nav_pct = max_single_coin_nav_pct
         self.taker_fee_rate = taker_fee_rate
         self.maker_fee_rate = maker_fee_rate
         self.state_path = state_path
@@ -617,6 +622,7 @@ class PaperTradingSimulator:
             ms = snapshot.extra_signals.get("microstructure") or {}
             hit_rules = {h.rule_name for h in (event.anomalies if event else ())}
 
+            adaptive = compute_adaptive_thresholds(snapshot, coin)
             risk_tier = str(risk.get("tier") or "P2").upper()
             risk_score = int(risk.get("score") or 0)
             cx_prem = float(cx.get("effective_premium_pct") or 0.0) if isinstance(cx, dict) else 0.0
@@ -625,7 +631,7 @@ class PaperTradingSimulator:
                 launch.get("vetoed")
                 or risk_tier == "P0"
                 or cx_prem >= 4.0
-                or oc_r1_usd >= 150_000.0
+                or oc_r1_usd >= adaptive.onchain_1h_severe_usd
             )
 
             # 2) Fill or cancel resting pullback limit orders
@@ -671,7 +677,7 @@ class PaperTradingSimulator:
                     and (now_ts - pos.last_trim_ts) >= 4 * 3600.0
                     and (
                         pos.unrealized_pnl_pct >= 25.0
-                        or (pos.unrealized_pnl_pct >= 15.0 and oc_r1_usd >= 150_000.0)
+                        or (pos.unrealized_pnl_pct >= 15.0 and oc_r1_usd >= adaptive.onchain_1h_severe_usd)
                     )
                 ):
                     self._cancel_orders_for_symbol_locked(pos.symbol)
@@ -731,7 +737,10 @@ class PaperTradingSimulator:
                     and (
                         risk_score >= 2
                         or str(ms.get("regime_4h") or "") == "bearish"
-                        or (snapshot.smart_money_net_1h_usd is not None and snapshot.smart_money_net_1h_usd <= -50_000.0)
+                        or (
+                            snapshot.smart_money_net_1h_usd is not None
+                            and snapshot.smart_money_net_1h_usd <= -(adaptive.sm_outflow_1h_usd * 0.5)
+                        )
                     )
                 ):
                     pos.trail_t1_done = True
@@ -750,6 +759,31 @@ class PaperTradingSimulator:
                     )
                     if t is not None:
                         emitted.append(t)
+
+                # 3e) Single-Coin Portfolio Concentration Rebalance (e.g. microcap 10x -> midcap)
+                # Prevents one surging position from exceeding 25% of total NAV and compounding 8h funding bleed.
+                elif self.max_single_coin_nav_pct > 0 and pos.unrealized_pnl_pct >= 80.0:
+                    nav_now = self.total_equity_usd()
+                    weight_pct = (pos.notional_usd / nav_now * 100.0) if nav_now > 0 else 0.0
+                    if (
+                        weight_pct >= self.max_single_coin_nav_pct
+                        and (now_ts - pos.last_concentration_trim_ts) >= 24 * 3600.0
+                    ):
+                        pos.last_concentration_trim_ts = now_ts
+                        t = self._execute_sell_locked(
+                            pos,
+                            price=snapshot.price,
+                            fraction=0.25,
+                            action="TRIM",
+                            reason_zh=(
+                                f"单币仓位占比达总净值{weight_pct:.1f}%（浮盈{pos.unrealized_pnl_pct:+.0f}%），"
+                                "按风控上限自动止盈再平衡25%"
+                            ),
+                            ts_iso=ts_iso,
+                            now_ts=now_ts,
+                        )
+                        if t is not None:
+                            emitted.append(t)
 
             # --------------------------------------------------------------
             # 4) SCALE-IN / ADD LOGIC (Deploy $600k cash on high-conf liftoffs)

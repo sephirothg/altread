@@ -20,6 +20,8 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
+from config.watchlist import CoinConfig
+from layer1.adaptive import compute_adaptive_thresholds
 from utils.models import MarketSnapshot
 
 
@@ -238,6 +240,7 @@ class LaunchScorer:
         history: Sequence[MarketSnapshot] = (),
         *,
         risk_assessment: dict[str, Any] | None = None,
+        coin: CoinConfig | None = None,
     ) -> LaunchAssessment:
         """Compute 0-100% launch confidence, alert gate, and 1x-spot entry plan."""
         ms = snapshot.extra_signals.get("microstructure")
@@ -247,6 +250,7 @@ class LaunchScorer:
         oc = snapshot.extra_signals.get("onchain_flow")
         oc = oc if isinstance(oc, dict) else {}
         risk = risk_assessment if isinstance(risk_assessment, dict) else {}
+        adaptive = compute_adaptive_thresholds(snapshot, coin)
 
         # ------------------------------------------------------------------
         # 1) Hard Safety Veto: never call a long launch while distributing!
@@ -295,7 +299,9 @@ class LaunchScorer:
                     f"跨所现货显著偏弱（折价 {eff_p:+.1f}% / 1h现货 {cx_spot_1h or 0.0:+.1f}%），疑似外所出货，禁止做多"
                 ),
             )
-        if oc_r1_usd >= 150_000.0 or oc_r1_pct >= 0.20:
+        if oc_r1_usd >= adaptive.onchain_1h_severe_usd or (
+            oc_r1_pct >= 0.20 and oc_r1_usd >= adaptive.onchain_1h_early_usd
+        ):
             return LaunchAssessment(
                 stage="NONE",
                 stage_label_zh="风控禁多（链上集中进所）",
@@ -401,8 +407,10 @@ class LaunchScorer:
             or (v24_vs_7d is not None and v24_vs_7d >= 2.2 and (eff_vm is None or eff_vm >= 1.8))
             or (oi_surging_now and ((eff_vm is not None and eff_vm >= 1.8) or (bar4h_vm is not None and bar4h_vm >= 2.5)))
         )
-        px_awake = (bar4h_chg is not None and bar4h_chg >= 4.5) or (
-            px_12h is not None and px_12h >= 6.0 and (bar4h_chg is None or bar4h_chg >= 2.0)
+        px_awake = (bar4h_chg is not None and bar4h_chg >= adaptive.bar4h_awake_pct) or (
+            px_12h is not None
+            and px_12h >= round(adaptive.bar4h_awake_pct * 1.33, 2)
+            and (bar4h_chg is None or bar4h_chg >= 2.0)
         )
         deep_bottom_reversal = (
             (bar4h_chg is not None and bar4h_chg >= 12.0)
@@ -578,7 +586,10 @@ class LaunchScorer:
         elif top_ls is not None and ls is not None and ls > 0 and top_ls >= ls * 1.15 and top_ls >= 1.10:
             p4 += 8
             p4_parts.append(f"大户多空{top_ls:.2f}>散户{ls:.2f}")
-        elif (snapshot.smart_money_net_1h_usd or 0.0) >= 50_000.0 or (snapshot.smart_money_net_24h_usd or 0.0) >= 100_000.0:
+        elif (
+            (snapshot.smart_money_net_1h_usd or 0.0) >= adaptive.sm_inflow_1h_usd
+            or (snapshot.smart_money_net_24h_usd or 0.0) >= adaptive.sm_inflow_24h_usd
+        ):
             p4 += 6
             p4_parts.append("聪明钱持续净流入")
 

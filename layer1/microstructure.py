@@ -22,6 +22,13 @@ from typing import Any
 
 from config.settings import Layer1Thresholds
 from config.watchlist import CoinConfig
+from layer1.adaptive import (
+    ATR_4H_CAP_PCT,
+    ATR_4H_FLOOR_PCT,
+    clamp,
+    compute_adaptive_thresholds,
+    compute_median_atr_pct,
+)
 from layer1.extensions import AnomalyRule, SignalProvider
 from utils.models import AnomalyHit, MarketSnapshot
 
@@ -83,6 +90,7 @@ class Regime4hMetrics:
     broke_3d_high: bool = False
     broke_7d_high: bool = False
     bar4h_ts_ms: int | None = None
+    atr_4h_pct: float | None = None
 
 
 @dataclass(slots=True)
@@ -237,6 +245,7 @@ class LiveMicrostructureClient(MicrostructureDataClient):
                 broke_3d = bool(high_3d and b_c > high_3d)
                 broke_7d = bool(high_7d and b_c > high_7d)
 
+            atr_4h_pct = compute_median_atr_pct(klines, period=14)
             result = Regime4hMetrics(
                 regime=regime,
                 close_price=last_close,
@@ -262,6 +271,7 @@ class LiveMicrostructureClient(MicrostructureDataClient):
                 broke_3d_high=broke_3d,
                 broke_7d_high=broke_7d,
                 bar4h_ts_ms=b_ts,
+                atr_4h_pct=atr_4h_pct,
             )
         except Exception as exc:
             logger.debug("4H regime fetch unavailable for %s: %s", binance_symbol, exc)
@@ -425,18 +435,30 @@ class MicrostructureSignalProvider(SignalProvider):
             elif oi_vol_ratio >= 1.2:
                 concentration_tier = "elevated"
 
-        # Priority #2: 4H Trend Regime + latest closed 15m bar
+        # Priority #2: 4H Trend Regime + latest closed 15m bar (volatility-adaptive move floor)
         regime_4h = self.client.fetch_4h_regime(coin.binance_symbol)
+        atr_raw = regime_4h.atr_4h_pct if regime_4h is not None else None
+        atr_clamped = (
+            round(clamp(atr_raw, ATR_4H_FLOOR_PCT, ATR_4H_CAP_PCT), 2)
+            if atr_raw is not None and atr_raw > 0
+            else None
+        )
+        bar15m_move_thr = (
+            round(clamp(atr_clamped * 0.60, 2.2, 5.5), 2)
+            if atr_clamped is not None
+            else 3.0
+        )
+        wick_floor = round(max(1.5, bar15m_move_thr * 0.65), 2)
         bar15m = self.client.fetch_latest_15m_bar(coin.binance_symbol)
         bar15m_class = "none"
         if bar15m is not None:
             if (
-                bar15m.drop_from_open_pct <= -3.0
+                bar15m.drop_from_open_pct <= -bar15m_move_thr
                 and bar15m.recovery_ratio >= 0.60
-                and bar15m.lower_wick_pct >= 2.0
+                and bar15m.lower_wick_pct >= wick_floor
             ):
                 bar15m_class = "shakeout_recovery"
-            elif bar15m.body_pct <= -3.0 and bar15m.recovery_ratio < 0.25:
+            elif bar15m.body_pct <= -bar15m_move_thr and bar15m.recovery_ratio < 0.25:
                 bar15m_class = "solid_breakdown"
 
         # Priority #1: 12h Stealth OI Compression
@@ -449,6 +471,8 @@ class MicrostructureSignalProvider(SignalProvider):
             "regime_4h": regime_4h.regime if regime_4h is not None else "unknown",
             "ema20_4h": regime_4h.ema20 if regime_4h is not None else None,
             "ema50_4h": regime_4h.ema50 if regime_4h is not None else None,
+            "atr_4h_pct": atr_raw,
+            "atr_4h_clamped_pct": atr_clamped,
             "bar15m_classification": bar15m_class,
         }
         if regime_4h is not None:
@@ -540,12 +564,14 @@ class ShakeoutVsBreakdownRule(AnomalyRule):
         wick_pct = float(ms.get("bar15m_lower_wick_pct") or 0.0)
         rec_ratio = float(ms.get("bar15m_recovery_ratio") or 0.0)
 
+        adaptive = compute_adaptive_thresholds(snapshot, coin)
         # Check on-chain cleanliness (never flag bullish shakeout during active CEX dump/split)
         onchain = snapshot.extra_signals.get("onchain_flow")
         onchain_dump_risk = bool(
             isinstance(onchain, dict)
             and (
-                float(onchain.get("cex_inflow_usd") or 0.0) >= 50_000.0
+                float(onchain.get("realized_1h_usd", onchain.get("cex_inflow_usd") or 0.0))
+                >= adaptive.onchain_1h_early_usd
                 or int(onchain.get("max_split_recipients") or 0) >= 3
             )
         )
@@ -568,7 +594,7 @@ class ShakeoutVsBreakdownRule(AnomalyRule):
             )
             sm_not_bleeding = (
                 snapshot.smart_money_net_1h_usd is None
-                or snapshot.smart_money_net_1h_usd > -100_000.0
+                or snapshot.smart_money_net_1h_usd > -adaptive.sm_outflow_1h_usd
             )
             taker_ok = (
                 snapshot.taker_buy_sell_ratio is None
@@ -581,8 +607,8 @@ class ShakeoutVsBreakdownRule(AnomalyRule):
                     metric="bar15m_lower_wick_pct",
                     current_value=wick_pct,
                     baseline_value=0.0,
-                    threshold=3.0,
-                    severity="high" if abs(drop_pct) >= 4.5 else "medium",
+                    threshold=adaptive.bar15m_move_pct,
+                    severity="high" if abs(drop_pct) >= adaptive.bar15m_move_pct * 1.5 else "medium",
                     description=(
                         f"15m shakeout V-recovery in {regime} 4H regime: "
                         f"flushed {drop_pct:.2f}% then recovered {rec_ratio * 100:.0f}% "
@@ -625,8 +651,8 @@ class ShakeoutVsBreakdownRule(AnomalyRule):
                     metric="bar15m_body_pct",
                     current_value=body_pct,
                     baseline_value=0.0,
-                    threshold=-3.0,
-                    severity="high" if body_pct <= -4.5 else "medium",
+                    threshold=-adaptive.bar15m_move_pct,
+                    severity="high" if body_pct <= -(adaptive.bar15m_move_pct * 1.5) else "medium",
                     description=(
                         f"15m solid breakdown ({body_pct:+.2f}%, recovery only {rec_ratio * 100:.0f}%) "
                         f"in {regime} 4H regime"
@@ -684,13 +710,15 @@ class StealthOICompressionRule(AnomalyRule):
         if px12 is None or rng12 is None or oi12 is None:
             return None
 
+        adaptive = compute_adaptive_thresholds(snapshot, coin)
+        eff_min_oi_usd = min(self.min_oi_usd, adaptive.min_stealth_oi_usd)
         if abs(float(px12)) > self.max_abs_px_change_pct:
             return None
         if float(rng12) > self.max_range_12h_pct:
             return None
         if float(oi12) < self.min_oi_change_12h_pct:
             return None
-        if oi_usd < self.min_oi_usd:
+        if oi_usd < eff_min_oi_usd:
             return None
 
         now = self._clock()
@@ -825,12 +853,16 @@ class ConcentrationFundingRule(AnomalyRule):
             if (snapshot.low_30d is not None and snapshot.low_30d > 0)
             else None
         )
+        adaptive = compute_adaptive_thresholds(snapshot, coin)
         pos_funding_hot_ctx = (
             (fr is not None and fr >= 0.0008)
             or (snapshot.price_change_pct_24h is not None and snapshot.price_change_pct_24h >= 8.0)
             or (mult_30d is not None and mult_30d >= 1.8)
             or (oi12_pos is not None and float(oi12_pos) >= 8.0)
-            or (snapshot.smart_money_net_1h_usd is not None and snapshot.smart_money_net_1h_usd <= -50_000.0)
+            or (
+                snapshot.smart_money_net_1h_usd is not None
+                and snapshot.smart_money_net_1h_usd <= -(adaptive.sm_outflow_1h_usd * 0.5)
+            )
         )
         if fr is not None and fr >= self.extreme_pos_funding and pos_funding_hot_ctx:
             if self._can_fire(coin.symbol, "funding_extreme_high"):
@@ -867,8 +899,14 @@ class ConcentrationFundingRule(AnomalyRule):
         has_spark = (
             (fr is not None and fr <= -0.0010)
             or (oi12 is not None and float(oi12) >= 5.0)
-            or (snapshot.smart_money_net_1h_usd is not None and snapshot.smart_money_net_1h_usd >= 50_000.0)
-            or (snapshot.smart_money_net_24h_usd is not None and snapshot.smart_money_net_24h_usd >= 50_000.0)
+            or (
+                snapshot.smart_money_net_1h_usd is not None
+                and snapshot.smart_money_net_1h_usd >= adaptive.sm_inflow_1h_usd
+            )
+            or (
+                snapshot.smart_money_net_24h_usd is not None
+                and snapshot.smart_money_net_24h_usd >= adaptive.sm_inflow_1h_usd
+            )
         )
         if (
             fr is not None
@@ -944,10 +982,14 @@ class ShortCostBreakoutRule(AnomalyRule):
         if not (prev.price <= s_avg < snapshot.price):
             return None
 
+        adaptive = compute_adaptive_thresholds(snapshot, coin)
         if (snapshot.whale_short_count or 0) < self.min_short_whales:
             return None
         short_notional = (snapshot.whale_short_qty or 0.0) * snapshot.price
-        if short_notional < self.min_short_notional_usd:
+        eff_min_short_notional = (
+            adaptive.min_short_notional_usd if adaptive.oi_usd > 0 else self.min_short_notional_usd
+        )
+        if short_notional < eff_min_short_notional:
             return None
 
         # Confirmation: at least one supportive tailwind (low/neg funding, SM inflow, or taker buy)

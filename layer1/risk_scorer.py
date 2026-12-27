@@ -13,6 +13,8 @@ from dataclasses import asdict, dataclass, field
 from typing import Any
 
 from config.settings import Layer1Thresholds
+from config.watchlist import CoinConfig
+from layer1.adaptive import compute_adaptive_thresholds
 from utils.models import MarketSnapshot
 
 
@@ -76,10 +78,13 @@ class RiskScorer:
         snapshot: MarketSnapshot,
         history: Sequence[MarketSnapshot],
         thresholds: Layer1Thresholds,
+        *,
+        coin: CoinConfig | None = None,
     ) -> RiskAssessment:
         factors: list[RiskFactorHit] = []
         prev = history[-1] if history else None
         oldest = history[0] if history else None
+        adaptive = compute_adaptive_thresholds(snapshot, coin)
 
         price_mult_30d = (
             snapshot.price / snapshot.low_30d
@@ -96,7 +101,9 @@ class RiskScorer:
             split_n = int(onchain.get("max_split_recipients") or 0)
             split_pct = float(onchain.get("max_split_pct") or 0.0)
             split_usd = float(onchain.get("max_split_usd") or 0.0)
-            if in_usd >= 150_000.0 or (in_pct >= 0.20 and in_usd >= 50_000.0):
+            if in_usd >= adaptive.onchain_1h_severe_usd or (
+                in_pct >= 0.20 and in_usd >= adaptive.onchain_1h_early_usd
+            ):
                 factors.append(
                     RiskFactorHit(
                         code="onchain_cex_inflow",
@@ -105,7 +112,7 @@ class RiskScorer:
                         detail=f"Realized CEX/DEX outflow {in_pct:.2f}% (~${in_usd:,.0f})",
                     )
                 )
-            elif in_usd >= 50_000.0:
+            elif in_usd >= adaptive.onchain_1h_early_usd:
                 factors.append(
                     RiskFactorHit(
                         code="onchain_cex_inflow_early",
@@ -114,7 +121,7 @@ class RiskScorer:
                         detail=f"Early realized CEX/DEX outflow {in_pct:.2f}% (~${in_usd:,.0f})",
                     )
                 )
-            elif r24_usd >= 150_000.0:
+            elif r24_usd >= adaptive.onchain_24h_usd:
                 factors.append(
                     RiskFactorHit(
                         code="onchain_realized_24h",
@@ -123,7 +130,12 @@ class RiskScorer:
                         detail=f"24h cumulative realized outflow ~${r24_usd:,.0f}",
                     )
                 )
-            elif split_n >= 3 and split_pct >= 0.25 and (split_usd == 0.0 or split_usd >= 50_000.0) and (price_mult_30d is None or price_mult_30d >= 1.8):
+            elif (
+                split_n >= 3
+                and split_pct >= 0.25
+                and (split_usd == 0.0 or split_usd >= adaptive.onchain_1h_early_usd)
+                and (price_mult_30d is None or price_mult_30d >= 1.8)
+            ):
                 factors.append(
                     RiskFactorHit(
                         code="onchain_split",
@@ -174,7 +186,7 @@ class RiskScorer:
 
         if (
             price_chg_1m is not None
-            and price_chg_1m <= -2.0
+            and price_chg_1m <= -adaptive.risk_1m_drop_pct
             and ((oi_chg_1m is not None and oi_chg_1m <= -4.0) or (oi_chg_win is not None and oi_chg_win <= -6.0))
         ):
             drop_ref = oi_chg_1m if (oi_chg_1m is not None and oi_chg_1m <= -4.0) else oi_chg_win
@@ -188,7 +200,7 @@ class RiskScorer:
             )
         elif (
             snapshot.smart_money_net_1h_usd is not None
-            and snapshot.smart_money_net_1h_usd <= -100_000.0
+            and snapshot.smart_money_net_1h_usd <= -adaptive.sm_outflow_1h_usd
             and snapshot.long_short_ratio is not None
             and snapshot.long_short_ratio >= 1.6
         ):
@@ -245,10 +257,10 @@ class RiskScorer:
         if (
             snapshot.liq_covered_minutes
             and snapshot.liq_covered_minutes > 0
-            and liq_long >= 50_000.0
+            and liq_long >= adaptive.liq_1pt_usd
             and liq_long >= liq_short * 2.0
         ):
-            pts = 2 if liq_long >= 200_000.0 else 1
+            pts = 2 if liq_long >= adaptive.liq_2pt_usd else 1
             factors.append(
                 RiskFactorHit(
                     code="long_liquidation_wave",
@@ -261,7 +273,7 @@ class RiskScorer:
             snapshot.taker_buy_sell_ratio is not None
             and snapshot.taker_buy_sell_ratio <= 0.55
             and price_chg_1m is not None
-            and price_chg_1m <= -2.0
+            and price_chg_1m <= -adaptive.risk_1m_drop_pct
             and (
                 snapshot.interval_volume is None
                 or snapshot.interval_volume >= thresholds.min_interval_volume_usd

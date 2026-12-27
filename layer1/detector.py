@@ -8,6 +8,7 @@ from collections.abc import Sequence
 
 from config.settings import Layer1Config
 from config.watchlist import CoinConfig
+from layer1.adaptive import compute_adaptive_thresholds
 from layer1.extensions import AnomalyRule
 from layer1.launch_scorer import LaunchScorer
 from layer1.risk_scorer import RiskScorer
@@ -76,7 +77,9 @@ class AnomalyDetector:
             if hit is not None:
                 anomalies.append(hit)
 
-        risk = self.risk_scorer.evaluate(snapshot, prior_snapshots, effective_thresholds)
+        risk = self.risk_scorer.evaluate(
+            snapshot, prior_snapshots, effective_thresholds, coin=coin
+        )
         onchain_sig = snapshot.extra_signals.get("onchain_flow")
         r1_usd = (
             float(onchain_sig.get("realized_1h_usd", onchain_sig.get("cex_inflow_usd") or 0.0))
@@ -146,6 +149,7 @@ class AnomalyDetector:
             snapshot,
             prior_snapshots,
             risk_assessment=risk_dict,
+            coin=coin,
         )
         launch_dict = launch.to_dict()
         snapshot.extra_signals["launch_assessment"] = launch_dict
@@ -250,6 +254,7 @@ class AnomalyDetector:
         ):
             effective_priority = "P1"
 
+        adaptive_dict = compute_adaptive_thresholds(snapshot, coin).to_dict()
         extra_context = {
             "tags": list(coin.tags),
             "custom_metadata": dict(coin.custom_metadata),
@@ -258,6 +263,7 @@ class AnomalyDetector:
             "smart_money_diagnosis": sm_diag,
             "risk_assessment": risk_dict,
             "launch_assessment": launch_dict,
+            "adaptive_thresholds": adaptive_dict,
         }
         return TriggerEvent(
             symbol=coin.symbol,
