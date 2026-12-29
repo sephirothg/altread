@@ -1254,8 +1254,13 @@ class Layer3AlertManager:
             inv_s = f"${float(inv):.6g}{sl_s}" if inv else "跌破结构低点"
             line6 = f"🎯 1x现货计划：买点 {zone_s}{deep_s}｜失效线 {inv_s}"
         elif tier == "P1":
-            def_px = cs.get("defense_price") or ema20
-            def_s = f"跌破 ${float(def_px):.6g} 且散户继续追多则升级 P0" if def_px else "补齐第3维共振则升级 P0"
+            def_candidates = [
+                float(x)
+                for x in (cs.get("defense_price"), ms.get("ema50_4h"), ema20)
+                if x is not None and 0 < float(x) < snap.price
+            ]
+            def_px = max(def_candidates) if def_candidates else None
+            def_s = f"跌破 ${def_px:.6g} 且散户继续追多则升级 P0" if def_px else "补齐第3维共振则升级 P0"
             line6 = f"🛡️ 防守线：{def_s}｜同波段 2h 内合并提醒"
         else:
             wps = self.build_plain_watch_points(snap, risk=risk, anomalies=event.anomalies)
