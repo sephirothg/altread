@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import json
 import logging
+import threading
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import Any
 
 _TZ_BEIJING = timezone(timedelta(hours=8))
 
@@ -57,6 +59,9 @@ class Layer3AlertManager:
         else:
             self.channel = self._build_default_channel(config)
         self.decision_log_path: Path | None = config.decision_log_path
+        self.decision_log_max_bytes: int = 5 * 1024 * 1024
+        self.decision_log_backup_count: int = 3
+        self._log_lock = threading.Lock()
 
     def _build_default_channel(self, config: Layer3Config) -> AlertChannel:
         """Select Telegram delivery when configured, otherwise placeholder logging."""
@@ -1071,6 +1076,209 @@ class Layer3AlertManager:
             logger.warning("Alert card PNG rendering failed for %s: %s", event.symbol, exc)
             return None
 
+    @staticmethod
+    def _compact_extra_signals(extra_signals: dict[str, Any]) -> dict[str, Any]:
+        """Retain core research/audit telemetry while stripping heavy raw sub-arrays."""
+        out: dict[str, Any] = {}
+        oc = extra_signals.get("onchain_flow")
+        if isinstance(oc, dict) and oc:
+            w24 = oc.get("window_24h") if isinstance(oc.get("window_24h"), dict) else {}
+            out["onchain_flow"] = {
+                "chain": oc.get("chain"),
+                "status_1h": oc.get("status_1h"),
+                "realized_1h_usd": oc.get("realized_1h_usd", oc.get("cex_inflow_usd")),
+                "redistributed_1h_usd": oc.get("redistributed_1h_usd"),
+                "realized_24h_live_usd": oc.get("realized_24h_live_usd"),
+                "window_24h": {
+                    "realized_usd": w24.get("realized_usd"),
+                    "realized_tokens": w24.get("realized_tokens"),
+                    "realized_pct": w24.get("realized_pct"),
+                    "hop2_realized_usd": w24.get("hop2_realized_usd"),
+                    "redistributed_usd": w24.get("redistributed_usd"),
+                    "external_inflow_usd": w24.get("external_inflow_usd"),
+                } if w24 else {},
+            }
+        ms = extra_signals.get("microstructure")
+        if isinstance(ms, dict) and ms:
+            out["microstructure"] = {
+                "regime_4h": ms.get("regime_4h"),
+                "oi_to_24h_vol_ratio": ms.get("oi_to_24h_vol_ratio"),
+                "atr_4h_pct": ms.get("atr_4h_pct"),
+                "bar15m_classification": ms.get("bar15m_classification"),
+                "oi_change_12h_pct": ms.get("oi_change_12h_pct"),
+                "px_change_12h_pct": ms.get("px_change_12h_pct"),
+                "taker_sell_24h_usd": ms.get("taker_sell_24h_usd"),
+                "taker_net_24h_usd": ms.get("taker_net_24h_usd"),
+                "taker_sell_share_24h_pct": ms.get("taker_sell_share_24h_pct"),
+            }
+        cx = extra_signals.get("cross_exchange_spot")
+        if isinstance(cx, dict) and cx:
+            out["cross_exchange_spot"] = {
+                "status": cx.get("status"),
+                "lead_venue": cx.get("lead_venue"),
+                "lead_price": cx.get("lead_price"),
+                "effective_premium_pct": cx.get("effective_premium_pct"),
+                "worst_major_premium_pct": cx.get("worst_major_premium_pct"),
+                "spot_chg_1h_pct": cx.get("spot_chg_1h_pct"),
+                "has_binance_spot": cx.get("has_binance_spot"),
+            }
+        cs = extra_signals.get("cycle_stage")
+        if isinstance(cs, dict) and cs:
+            out["cycle_stage"] = {
+                "stage_code": cs.get("stage_code"),
+                "stage_label_zh": cs.get("stage_label_zh"),
+                "mult_90d": cs.get("mult_90d"),
+                "defense_price": cs.get("defense_price"),
+                "next_milestone_price": cs.get("next_milestone_price"),
+            }
+        risk = extra_signals.get("risk_assessment")
+        if isinstance(risk, dict) and risk:
+            out["risk_assessment"] = {
+                "score": risk.get("score"),
+                "tier": risk.get("tier"),
+                "hard_exit": risk.get("hard_exit"),
+                "summary_zh": risk.get("summary_zh"),
+                "factors": [
+                    {"code": f.get("code"), "points": f.get("points")}
+                    for f in (risk.get("factors") or [])
+                    if isinstance(f, dict)
+                ],
+            }
+        launch = extra_signals.get("launch_assessment")
+        if isinstance(launch, dict) and launch:
+            out["launch_assessment"] = {
+                "stage": launch.get("stage"),
+                "confidence_pct": launch.get("confidence_pct"),
+                "should_alert": launch.get("should_alert"),
+                "vetoed": launch.get("vetoed"),
+                "fake_breakout_trap": launch.get("fake_breakout_trap"),
+            }
+        return out
+
+    def _build_audit_record(
+        self,
+        event: TriggerEvent,
+        judgment: Layer2Judgment | None,
+        decision: AlertDecision,
+    ) -> dict[str, Any]:
+        """Build a compact, non-duplicated audit record compatible with review_decisions & auditors."""
+        snap = event.snapshot
+        is_suppressed = decision.status in {"suppressed_cooldown", "suppressed_quiet_hours"}
+        compact_signals = self._compact_extra_signals(snap.extra_signals)
+
+        snap_payload: dict[str, Any] = {
+            "symbol": snap.symbol,
+            "binance_symbol": snap.binance_symbol,
+            "timestamp": snap.timestamp.isoformat(),
+            "price": snap.price,
+            "price_change_pct_24h": snap.price_change_pct_24h,
+            "quote_volume_24h": snap.quote_volume_24h,
+            "interval_volume": snap.interval_volume,
+            "open_interest": snap.open_interest,
+            "open_interest_value": snap.open_interest_value,
+            "long_short_ratio": snap.long_short_ratio,
+            "top_trader_long_short_ratio": snap.top_trader_long_short_ratio,
+            "taker_buy_sell_ratio": snap.taker_buy_sell_ratio,
+            "funding_rate": snap.funding_rate,
+            "smart_money_net_1h_usd": snap.smart_money_net_1h_usd,
+            "smart_money_net_24h_usd": snap.smart_money_net_24h_usd,
+            "extra_signals": compact_signals,
+        }
+        if not is_suppressed:
+            snap_payload.update(
+                {
+                    "whale_long_qty": snap.whale_long_qty,
+                    "whale_short_qty": snap.whale_short_qty,
+                    "whale_long_avg_price": snap.whale_long_avg_price,
+                    "whale_short_avg_price": snap.whale_short_avg_price,
+                    "smart_money_ls_ratio": snap.smart_money_ls_ratio,
+                    "liq_long_usd": snap.liq_long_usd,
+                    "liq_short_usd": snap.liq_short_usd,
+                    "low_30d": snap.low_30d,
+                    "high_30d": snap.high_30d,
+                }
+            )
+
+        anomalies_payload = [
+            {
+                "rule_name": hit.rule_name,
+                "metric": hit.metric,
+                "current_value": hit.current_value,
+                "threshold": hit.threshold,
+                "severity": hit.severity,
+                "description": hit.description,
+            }
+            for hit in event.anomalies
+        ]
+        trigger_payload: dict[str, Any] = {
+            "event_id": event.event_id,
+            "symbol": event.symbol,
+            "binance_symbol": event.binance_symbol,
+            "priority": event.priority,
+            "triggered_at": event.triggered_at.isoformat(),
+            "reasons": event.reasons,
+            "anomalies": anomalies_payload,
+            "snapshot": snap_payload,
+        }
+        if not is_suppressed:
+            trigger_payload["extra_context"] = {
+                "metrics_delta": event.extra_context.get("metrics_delta") or {},
+                "smart_money_diagnosis": event.extra_context.get("smart_money_diagnosis") or {},
+                "risk_assessment": compact_signals.get("risk_assessment") or event.extra_context.get("risk_assessment"),
+                "launch_assessment": compact_signals.get("launch_assessment") or event.extra_context.get("launch_assessment"),
+            }
+
+        judgment_payload: dict[str, Any] | None = None
+        if judgment is not None:
+            judgment_payload = {
+                "event_id": judgment.event_id,
+                "symbol": judgment.symbol,
+                "passed": judgment.passed,
+                "reason": judgment.reason,
+                "sentiment": judgment.sentiment,
+                "confidence": judgment.confidence,
+                "summary": judgment.summary,
+                "sources_checked": judgment.sources_checked,
+                "model": judgment.model,
+                "evaluated_at": judgment.evaluated_at.isoformat(),
+            }
+
+        dec_dict = decision.to_dict()
+        return {
+            "timestamp": dec_dict["decided_at"],
+            "symbol": decision.symbol,
+            "priority": decision.priority,
+            "action": decision.status,
+            "reason": decision.reason,
+            "decision": dec_dict,
+            "trigger": trigger_payload,
+            "judgment": judgment_payload,
+        }
+
+    def _rotate_decision_log_if_needed(self) -> None:
+        """Rotate decisions.jsonl when size exceeds ``decision_log_max_bytes`` (keep N backups)."""
+        if self.decision_log_path is None or self.decision_log_max_bytes <= 0:
+            return
+        try:
+            if not self.decision_log_path.is_file():
+                return
+            if self.decision_log_path.stat().st_size < self.decision_log_max_bytes:
+                return
+            backups = max(1, self.decision_log_backup_count)
+            for idx in range(backups, 0, -1):
+                src = (
+                    self.decision_log_path
+                    if idx == 1
+                    else self.decision_log_path.with_name(f"{self.decision_log_path.name}.{idx - 1}")
+                )
+                dst = self.decision_log_path.with_name(f"{self.decision_log_path.name}.{idx}")
+                if src.exists():
+                    if dst.exists():
+                        dst.unlink(missing_ok=True)
+                    src.replace(dst)
+        except OSError as exc:
+            logger.warning("Failed to rotate decision log %s: %s", self.decision_log_path, exc)
+
     def _log_decision(
         self,
         event: TriggerEvent,
@@ -1093,15 +1301,14 @@ class Layer3AlertManager:
 
         if self.decision_log_path is None:
             return
-        record = {
-            "decision": decision.to_dict(),
-            "trigger": event.to_dict(),
-            "judgment": judgment.to_dict() if judgment is not None else None,
-        }
+        record = self._build_audit_record(event, judgment, decision)
+        line = json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n"
         try:
-            self.decision_log_path.parent.mkdir(parents=True, exist_ok=True)
-            with self.decision_log_path.open("a", encoding="utf-8") as fh:
-                fh.write(json.dumps(record) + "\n")
+            with self._log_lock:
+                self.decision_log_path.parent.mkdir(parents=True, exist_ok=True)
+                self._rotate_decision_log_if_needed()
+                with self.decision_log_path.open("a", encoding="utf-8") as fh:
+                    fh.write(line)
         except OSError as exc:
             logger.warning("Failed to append Layer 3 audit log %s: %s", self.decision_log_path, exc)
 

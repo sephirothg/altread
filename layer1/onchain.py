@@ -234,6 +234,39 @@ class LiveOnChainClient(OnChainClient):
     def __init__(self, *, alchemy_api_key: str = "", timeout_seconds: float = 12.0) -> None:
         self.alchemy_api_key = alchemy_api_key.strip()
         self.timeout_seconds = timeout_seconds
+        self._cursor_lock = threading.Lock()
+        # (chain_lower, contract_lower, scope_key) -> highest observed block number
+        self._block_cursors: dict[tuple[str, str, str], int] = {}
+
+    @staticmethod
+    def _parse_block_num(raw: Any) -> int | None:
+        if raw is None or raw == "":
+            return None
+        if isinstance(raw, int):
+            return raw if raw >= 0 else None
+        s = str(raw).strip()
+        if not s:
+            return None
+        try:
+            return int(s, 16) if s.lower().startswith("0x") else int(s)
+        except ValueError:
+            return None
+
+    def _from_block_for_scope(self, chain: str, contract_lower: str, scope: str, overlap: int = 20) -> str:
+        with self._cursor_lock:
+            last_blk = self._block_cursors.get((chain, contract_lower, scope))
+        if last_blk is None or last_blk <= 0:
+            return "0x0"
+        return hex(max(0, last_blk - overlap))
+
+    def _advance_cursor(self, chain: str, contract_lower: str, scope: str, block_num: int | None) -> None:
+        if block_num is None or block_num <= 0:
+            return
+        key = (chain, contract_lower, scope)
+        with self._cursor_lock:
+            prev = self._block_cursors.get(key)
+            if prev is None or block_num > prev:
+                self._block_cursors[key] = block_num
 
     def _get_json(self, url: str) -> Any:
         req = urllib.request.Request(url, headers={"User-Agent": "altcoin-monitor-onchain/0.2"})
@@ -337,10 +370,16 @@ class LiveOnChainClient(OnChainClient):
             return []
         endpoint = f"https://{host}/v2/{self.alchemy_api_key}"
 
+        c_lower = chain.strip().lower()
+        contract_lower = contract.strip().lower()
         dedup: dict[str, OnChainTransfer] = {}
 
-        def _ingest_transfers(res: dict[str, Any]) -> None:
+        def _ingest_transfers(res: dict[str, Any]) -> int | None:
+            max_blk: int | None = None
             for tx in res.get("result", {}).get("transfers", []):
+                blk = self._parse_block_num(tx.get("blockNum"))
+                if blk is not None and (max_blk is None or blk > max_blk):
+                    max_blk = blk
                 val = tx.get("value")
                 ts_iso = tx.get("metadata", {}).get("blockTimestamp")
                 if val is None or not ts_iso:
@@ -360,37 +399,47 @@ class LiveOnChainClient(OnChainClient):
                     to_addr=to,
                     amount_tokens=amt,
                 )
+            return max_blk
 
         # 1) Contract-wide sweep + 2) Targeted per-holder history fetched concurrently (6 workers)
-        # so 10-holder EVM polls finish in ~2-3s instead of ~35s sequentially.
+        # Uses per-scope incremental block cursor (with 20-block safety overlap) after first warmup.
         max_cnt_hex = hex(max(1, min(60, limit_per_address)))
-        queries: list[dict[str, Any]] = [
-            {
-                "fromBlock": "0x0",
-                "toBlock": "latest",
-                "contractAddresses": [contract],
-                "category": ["erc20"],
-                "withMetadata": True,
-                "maxCount": "0x64",
-                "order": "desc",
-            }
+        queries: list[tuple[str, dict[str, Any]]] = [
+            (
+                "*contract*",
+                {
+                    "fromBlock": self._from_block_for_scope(c_lower, contract_lower, "*contract*"),
+                    "toBlock": "latest",
+                    "contractAddresses": [contract],
+                    "category": ["erc20"],
+                    "withMetadata": True,
+                    "maxCount": "0x64",
+                    "order": "desc",
+                },
+            )
         ]
         for addr in watched_addresses:
+            scope_base = addr.lower()
             for direction_key in ("fromAddress", "toAddress"):
+                scope = f"{scope_base}:{direction_key}"
                 queries.append(
-                    {
-                        "fromBlock": "0x0",
-                        "toBlock": "latest",
-                        "contractAddresses": [contract],
-                        direction_key: addr,
-                        "category": ["erc20"],
-                        "withMetadata": True,
-                        "maxCount": max_cnt_hex,
-                        "order": "desc",
-                    }
+                    (
+                        scope,
+                        {
+                            "fromBlock": self._from_block_for_scope(c_lower, contract_lower, scope),
+                            "toBlock": "latest",
+                            "contractAddresses": [contract],
+                            direction_key: addr,
+                            "category": ["erc20"],
+                            "withMetadata": True,
+                            "maxCount": max_cnt_hex,
+                            "order": "desc",
+                        },
+                    )
                 )
 
-        def _run_rpc(param_obj: dict[str, Any]) -> dict[str, Any] | None:
+        def _run_rpc(item: tuple[str, dict[str, Any]]) -> tuple[str, dict[str, Any] | None]:
+            scope, param_obj = item
             try:
                 res = self._post_json(
                     endpoint,
@@ -401,15 +450,26 @@ class LiveOnChainClient(OnChainClient):
                         "params": [param_obj],
                     },
                 )
-                return None if "error" in res else res
+                return scope, (None if "error" in res else res)
             except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as exc:
                 logger.debug("Alchemy transfer query failed (%s): %s", chain, exc)
-                return None
+                return scope, None
 
+        overall_max_blk: int | None = None
+        seen_scopes: list[str] = []
         with ThreadPoolExecutor(max_workers=min(6, len(queries))) as pool:
-            for res in pool.map(_run_rpc, queries):
+            for scope, res in pool.map(_run_rpc, queries):
                 if res is not None:
-                    _ingest_transfers(res)
+                    seen_scopes.append(scope)
+                    scope_blk = _ingest_transfers(res)
+                    if scope_blk is not None:
+                        self._advance_cursor(c_lower, contract_lower, scope, scope_blk)
+                        if overall_max_blk is None or scope_blk > overall_max_blk:
+                            overall_max_blk = scope_blk
+        # Advance quiet scopes to overall_max_blk so idle watched wallets stop re-scanning from 0x0
+        if overall_max_blk is not None:
+            for scope in seen_scopes:
+                self._advance_cursor(c_lower, contract_lower, scope, overall_max_blk)
         return list(dedup.values())
 
     def _fetch_ton_transfers(
@@ -714,6 +774,8 @@ class OnChainSignalProvider(SignalProvider):
         client: OnChainClient | None = None,
         now_fn: Callable[[], float] = time.time,
         state_path: Path | None = None,
+        unwatched_dust_usd_floor: float = 5_000.0,
+        save_interval_seconds: float = 300.0,
     ) -> None:
         self.config = config
         self.client = client or LiveOnChainClient(
@@ -722,12 +784,16 @@ class OnChainSignalProvider(SignalProvider):
         )
         self._now_fn = now_fn
         self.state_path: Path | None = Path(state_path) if state_path is not None else None
+        self._unwatched_dust_usd_floor: float = max(0.0, float(unwatched_dust_usd_floor))
+        self._save_interval_seconds: float = max(0.0, float(save_interval_seconds))
         self._state_lock = threading.Lock()
         self._last_poll_at: dict[str, float] = {}
         self._discovery_cache: dict[str, tuple[float, HolderDiscoveryResult]] = {}
         self._ledger: dict[str, dict[str, _LedgerRecord]] = {}
         self._warmed_up: set[str] = set()
         self._last_summary: dict[str, dict[str, Any]] = {}
+        self._ledger_dirty: bool = False
+        self._last_save_at: float = 0.0
         # Dynamic 2-hop child wallet watch table: symbol -> {lower_addr: _Hop2WatchEntry}
         self._hop2_watched: dict[str, dict[str, _Hop2WatchEntry]] = {}
         self._hop2_ttl_seconds: float = 72 * 3600.0
@@ -779,6 +845,7 @@ class OnChainSignalProvider(SignalProvider):
                     self._ledger[str(sym)] = bucket
                     loaded_total += len(bucket)
             if loaded_total > 0:
+                self._last_save_at = self._now_fn()
                 logger.info(
                     "Loaded %d persisted 24h on-chain transfer(s) across %d symbol(s) from %s",
                     loaded_total,
@@ -788,12 +855,52 @@ class OnChainSignalProvider(SignalProvider):
         except (OSError, json.JSONDecodeError, ValueError, TypeError) as exc:
             logger.warning("Failed to load on-chain ledger from %s: %s", self.state_path, exc)
 
-    def _save_ledger(self, now: float) -> None:
-        """Atomically persist pruned 24h transfer ledger to disk (OneDrive-safe replace)."""
+    def _is_eligible_for_ledger(
+        self,
+        tx: OnChainTransfer,
+        *,
+        watched_core: set[str],
+        hop2_set: set[str],
+        price_now: float,
+        total_supply: float,
+    ) -> bool:
+        """Keep ALL transfers touching watched top-holders or 2-hop children (even tiny drips),
+        while filtering out pure unwatched retail dust (< $5,000) from contract-wide sweeps."""
+        if tx.amount_tokens <= 0:
+            return False
+        frm = tx.from_addr.lower()
+        to = tx.to_addr.lower()
+        if frm == to or frm in _DEAD_ADDRESSES or to in _DEAD_ADDRESSES:
+            return False
+        if frm in watched_core or to in watched_core or frm in hop2_set or to in hop2_set:
+            return True
+        if self._unwatched_dust_usd_floor <= 0.0:
+            return True
+        if price_now > 0:
+            return (tx.amount_tokens * price_now) >= self._unwatched_dust_usd_floor
+        if total_supply > 0:
+            return (tx.amount_tokens / total_supply * 100.0) >= self.config.large_transfer_supply_pct
+        return True
+
+    def flush_ledger(self, *, now: float | None = None) -> None:
+        """Persist any pending dirty ledger updates immediately (called on graceful shutdown)."""
+        if self._ledger_dirty:
+            self._save_ledger(now if now is not None else self._now_fn(), force=True)
+
+    def _save_ledger(self, now: float, *, force: bool = False) -> None:
+        """Atomically persist pruned 24h transfer ledger with throttling (OneDrive-safe replace)."""
         if self.state_path is None:
             return
-        cutoff_24h = now - 24 * 3600.0
         with self._state_lock:
+            self._ledger_dirty = True
+            if (
+                not force
+                and self._save_interval_seconds > 0
+                and self._last_save_at > 0.0
+                and (now - self._last_save_at) < self._save_interval_seconds
+            ):
+                return
+            cutoff_24h = now - 24 * 3600.0
             symbols_payload: dict[str, list[dict[str, Any]]] = {}
             for sym, bucket in self._ledger.items():
                 rows: list[dict[str, Any]] = []
@@ -833,6 +940,8 @@ class OnChainSignalProvider(SignalProvider):
                 try:
                     tmp.write_text(raw_text, encoding="utf-8")
                     tmp.replace(self.state_path)
+                    self._last_save_at = now
+                    self._ledger_dirty = False
                     return
                 except PermissionError:
                     if attempt < 2:
@@ -840,6 +949,8 @@ class OnChainSignalProvider(SignalProvider):
                     else:
                         try:
                             self.state_path.write_text(raw_text, encoding="utf-8")
+                            self._last_save_at = now
+                            self._ledger_dirty = False
                             return
                         except OSError as exc:
                             logger.warning("Failed to persist on-chain ledger %s: %s", self.state_path, exc)
@@ -1174,6 +1285,15 @@ class OnChainSignalProvider(SignalProvider):
         )
 
         cutoff_24h = now - 24 * 3600
+        watched_core = {
+            a.lower()
+            for a in watched
+            if a.lower() not in cex_set
+            and a.lower() not in DEFAULT_EXCHANGE_ADDRESSES
+            and a.lower() not in dex_set
+            and a.lower() not in DEFAULT_DEX_POOL_ADDRESSES
+        }
+        hop2_set = set(active_hop2.keys())
 
         # Warmup on first observation: merge persisted + fetched 24h ledger silently,
         # expose window_24h display context immediately (is_fresh_poll=False, new_tx_count=0)
@@ -1181,9 +1301,30 @@ class OnChainSignalProvider(SignalProvider):
         if coin.symbol not in self._warmed_up:
             ledger = self._ledger.setdefault(coin.symbol, {})
             for tx in transfers:
-                if tx.timestamp_sec >= cutoff_24h and tx.tx_id not in ledger:
+                if (
+                    tx.timestamp_sec >= cutoff_24h
+                    and tx.tx_id not in ledger
+                    and self._is_eligible_for_ledger(
+                        tx,
+                        watched_core=watched_core,
+                        hop2_set=hop2_set,
+                        price_now=price,
+                        total_supply=total_supply,
+                    )
+                ):
                     ledger[tx.tx_id] = _LedgerRecord(tx=tx, seen_price=price, is_warmup=True)
-            stale_ids = [tid for tid, rec in ledger.items() if rec.tx.timestamp_sec < cutoff_24h]
+            stale_ids = [
+                tid
+                for tid, rec in ledger.items()
+                if rec.tx.timestamp_sec < cutoff_24h
+                or not self._is_eligible_for_ledger(
+                    rec.tx,
+                    watched_core=watched_core,
+                    hop2_set=hop2_set,
+                    price_now=price if price > 0 else rec.seen_price,
+                    total_supply=total_supply,
+                )
+            ]
             for tid in stale_ids:
                 del ledger[tid]
             self._warmed_up.add(coin.symbol)
@@ -1202,7 +1343,7 @@ class OnChainSignalProvider(SignalProvider):
             summary["is_warmup"] = True
             summary["_post_warmup"] = False
             self._last_summary[coin.symbol] = summary
-            self._save_ledger(now)
+            self._save_ledger(now, force=False)
             # Stagger each coin's post-warmup refresh across deterministic 60s buckets
             # so all watchlist coins do not hit EVM/TON RPCs in the exact same cycle.
             if self.config.poll_interval_seconds >= 120:
@@ -1223,12 +1364,25 @@ class OnChainSignalProvider(SignalProvider):
 
         ledger = self._ledger.setdefault(coin.symbol, {})
         new_count = 0
+        has_material_live_tx = False
         for tx in transfers:
-            if tx.tx_id not in ledger and tx.timestamp_sec >= cutoff_24h:
+            if (
+                tx.tx_id not in ledger
+                and tx.timestamp_sec >= cutoff_24h
+                and self._is_eligible_for_ledger(
+                    tx,
+                    watched_core=watched_core,
+                    hop2_set=hop2_set,
+                    price_now=price,
+                    total_supply=total_supply,
+                )
+            ):
                 ledger[tx.tx_id] = _LedgerRecord(tx=tx, seen_price=price, is_warmup=False)
                 new_count += 1
+                if price > 0 and (tx.amount_tokens * price) >= self.config.large_transfer_usd_floor:
+                    has_material_live_tx = True
 
-        # Prune entries strictly older than 24h (never drops recent entries arbitrarily)
+        # Prune entries strictly older than 24h (never drops recent watched/material entries)
         stale_ids = [tid for tid, rec in ledger.items() if rec.tx.timestamp_sec < cutoff_24h]
         for tid in stale_ids:
             del ledger[tid]
@@ -1248,8 +1402,8 @@ class OnChainSignalProvider(SignalProvider):
         summary["is_warmup"] = False
         summary["_post_warmup"] = True
         self._last_summary[coin.symbol] = summary
-        if new_count > 0 or stale_ids:
-            self._save_ledger(now)
+        if new_count > 0 or stale_ids or self._ledger_dirty:
+            self._save_ledger(now, force=has_material_live_tx)
         return summary
 
 

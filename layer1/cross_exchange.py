@@ -72,7 +72,7 @@ class LiveCrossExchangeSpotClient(CrossExchangeSpotClient):
         self,
         *,
         timeout_seconds: float = 8.0,
-        cache_ttl_seconds: float = 90.0,
+        cache_ttl_seconds: float = 120.0,
         dex_cache_ttl_seconds: float = 180.0,
         include_dex: bool = True,
         clock: Callable[[], float] = time.monotonic,
@@ -83,6 +83,7 @@ class LiveCrossExchangeSpotClient(CrossExchangeSpotClient):
         self.include_dex = include_dex
         self._clock = clock
         self._batch_lock = threading.Lock()
+        self._dex_batch_lock = threading.Lock()
         # venue_key -> (fetched_monotonic, {UPPER_SYMBOL: SpotVenueQuote})
         self._batch_cache: dict[str, tuple[float, dict[str, SpotVenueQuote]]] = {}
         # contract_lower -> (fetched_monotonic, SpotVenueQuote | None)
@@ -208,49 +209,108 @@ class LiveCrossExchangeSpotClient(CrossExchangeSpotClient):
                 )
         return out
 
+    @staticmethod
+    def _select_best_dex_pair(pairs: Sequence[dict[str, Any]], chain: str) -> SpotVenueQuote | None:
+        best: tuple[float, SpotVenueQuote] | None = None
+        chain_norm = "bsc" if chain.lower() in {"bsc", "bnb"} else chain.lower()
+        for p in pairs:
+            if not isinstance(p, dict):
+                continue
+            p_chain = str(p.get("chainId") or "").lower()
+            if chain_norm and p_chain and p_chain != chain_norm:
+                continue
+            px = float(p.get("priceUsd") or 0.0)
+            vol24 = float((p.get("volume") or {}).get("h24") or 0.0)
+            liq = float((p.get("liquidity") or {}).get("usd") or 0.0)
+            if px <= 0 or liq < 30_000.0 or vol24 < 50_000.0:
+                continue
+            dex_id = str(p.get("dexId") or "DEX")
+            label = f"{dex_id.capitalize()}({p_chain.upper()})"
+            chg_h24 = (p.get("priceChange") or {}).get("h24")
+            cand = SpotVenueQuote(
+                venue=label,
+                price=px,
+                quote_volume_24h=vol24,
+                change_24h_pct=float(chg_h24) if chg_h24 is not None else None,
+                is_dex=True,
+                liquidity_usd=liq,
+            )
+            if best is None or vol24 > best[0]:
+                best = (vol24, cand)
+        return best[1] if best is not None else None
+
+    def prefetch_dex_quotes(self, coins: Sequence[CoinConfig]) -> None:
+        """Batch-fetch stale DexScreener quotes (up to 30 contracts/request) with graceful fallback."""
+        if not self.include_dex:
+            return
+        with self._dex_batch_lock:
+            now = self._clock()
+            stale_items: list[tuple[str, str, str]] = []  # (cache_key, chain, contract)
+            seen_contracts: set[str] = set()
+            for coin in coins:
+                onchain_meta = coin.custom_metadata.get("onchain")
+                if not isinstance(onchain_meta, dict):
+                    continue
+                chain = str(onchain_meta.get("chain") or "").strip().lower()
+                contract = str(onchain_meta.get("contract") or "").strip()
+                if not chain or not contract:
+                    continue
+                key = f"{chain}:{contract.lower()}"
+                cached = self._dex_cache.get(key)
+                if cached is not None and (now - cached[0]) < self.dex_cache_ttl_seconds:
+                    continue
+                if contract.lower() in seen_contracts:
+                    continue
+                seen_contracts.add(contract.lower())
+                stale_items.append((key, chain, contract))
+
+            if not stale_items:
+                return
+
+            # DexScreener accepts up to 30 comma-separated token addresses per call
+            chunk_size = 30
+            for idx in range(0, len(stale_items), chunk_size):
+                chunk = stale_items[idx : idx + chunk_size]
+                joined = ",".join(urllib.parse.quote(c) for _, _, c in chunk)
+                try:
+                    url = f"https://api.dexscreener.com/latest/dex/tokens/{joined}"
+                    resp = self._get_json(url)
+                    pairs = resp.get("pairs") if isinstance(resp, dict) else None
+                    if not isinstance(pairs, list):
+                        continue
+                    by_token: dict[str, list[dict[str, Any]]] = {}
+                    for p in pairs:
+                        if not isinstance(p, dict):
+                            continue
+                        base_addr = str((p.get("baseToken") or {}).get("address") or "").strip().lower()
+                        if base_addr:
+                            by_token.setdefault(base_addr, []).append(p)
+                    for key, chain, contract in chunk:
+                        tok_pairs = by_token.get(contract.lower(), [])
+                        self._dex_cache[key] = (now, self._select_best_dex_pair(tok_pairs, chain))
+                except Exception as exc:
+                    logger.debug("DexScreener batch fetch failed (falling back per-coin): %s", exc)
+
     def _fetch_dex_quote(self, chain: str, contract: str) -> SpotVenueQuote | None:
         key = f"{chain.lower()}:{contract.lower()}"
         now = self._clock()
-        cached = self._dex_cache.get(key)
-        if cached is not None and (now - cached[0]) < self.dex_cache_ttl_seconds:
-            return cached[1]
+        with self._dex_batch_lock:
+            cached = self._dex_cache.get(key)
+            if cached is not None and (now - cached[0]) < self.dex_cache_ttl_seconds:
+                return cached[1]
         quote: SpotVenueQuote | None = None
         try:
             url = f"https://api.dexscreener.com/latest/dex/tokens/{urllib.parse.quote(contract)}"
             resp = self._get_json(url)
             pairs = resp.get("pairs") if isinstance(resp, dict) else None
             if isinstance(pairs, list):
-                best: tuple[float, SpotVenueQuote] | None = None
-                chain_norm = "bsc" if chain.lower() in {"bsc", "bnb"} else chain.lower()
-                for p in pairs:
-                    p_chain = str(p.get("chainId") or "").lower()
-                    if chain_norm and p_chain and p_chain != chain_norm:
-                        continue
-                    px = float(p.get("priceUsd") or 0.0)
-                    vol24 = float((p.get("volume") or {}).get("h24") or 0.0)
-                    liq = float((p.get("liquidity") or {}).get("usd") or 0.0)
-                    if px <= 0 or liq < 30_000.0 or vol24 < 50_000.0:
-                        continue
-                    dex_id = str(p.get("dexId") or "DEX")
-                    label = f"{dex_id.capitalize()}({p_chain.upper()})"
-                    chg_h24 = (p.get("priceChange") or {}).get("h24")
-                    cand = SpotVenueQuote(
-                        venue=label,
-                        price=px,
-                        quote_volume_24h=vol24,
-                        change_24h_pct=float(chg_h24) if chg_h24 is not None else None,
-                        is_dex=True,
-                        liquidity_usd=liq,
-                    )
-                    if best is None or vol24 > best[0]:
-                        best = (vol24, cand)
-                if best is not None:
-                    quote = best[1]
+                quote = self._select_best_dex_pair(pairs, chain)
         except Exception as exc:
             logger.debug("DexScreener spot quote failed for %s: %s", contract, exc)
             if cached is not None:
                 return cached[1]
-        self._dex_cache[key] = (now, quote)
+        with self._dex_batch_lock:
+            self._dex_cache[key] = (now, quote)
         return quote
 
     def _ensure_batches_fresh(self) -> None:
@@ -457,6 +517,14 @@ class CrossExchangeSignalProvider(SignalProvider):
     @property
     def name(self) -> str:
         return "cross_exchange_spot"
+
+    def prepare_cycle(self, coins: Sequence[CoinConfig]) -> None:
+        """Warm CEX batch caches and DexScreener multi-contract batch before per-coin polling."""
+        if not self.config.enabled:
+            return
+        if isinstance(self.client, LiveCrossExchangeSpotClient):
+            self.client._ensure_batches_fresh()
+            self.client.prefetch_dex_quotes(coins)
 
     def collect(
         self,

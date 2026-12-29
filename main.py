@@ -15,6 +15,7 @@ from layer1 import (
     LiquidationStream,
     MockMarketDataClient,
 )
+from layer1.cycle_stage import LiveCycleDataClient
 from utils.cross_exchange_hooks import build_cross_exchange_hook_bundle
 from utils.microstructure_hooks import build_microstructure_hook_bundle
 from utils.onchain_hooks import build_onchain_hook_bundle
@@ -48,7 +49,12 @@ def build_runtime(
     # Passive hook: surfaces per-coin custom_metadata to Layer 2 only if configured.
     l2_hooks.register_context_source(CoinMetadataContextHook())
     # Pure-Python on-chain, cross-exchange spot & microstructure signal extensions (0 cloud token, live mode only).
+    shared_cycle_client: LiveCycleDataClient | None = None
     if not use_mock:
+        shared_cycle_client = LiveCycleDataClient(
+            base_url=config.binance.base_url,
+            timeout_seconds=config.binance.timeout_seconds,
+        )
         if config.onchain.enabled:
             build_onchain_hook_bundle(config.onchain).register_into(l1_hooks, l2_hooks)
         if config.cross_exchange.enabled:
@@ -56,6 +62,7 @@ def build_runtime(
         build_microstructure_hook_bundle(
             binance_base_url=config.binance.base_url,
             timeout_seconds=config.binance.timeout_seconds,
+            cycle_client=shared_cycle_client,
         ).register_into(l1_hooks, l2_hooks)
 
     liq_stream: LiquidationStream | None = None
@@ -66,7 +73,11 @@ def build_runtime(
     market_client = (
         MockMarketDataClient(spike_symbol=simulate_spike)
         if use_mock
-        else BinanceFuturesClient(config.binance, liquidation_stream=liq_stream)
+        else BinanceFuturesClient(
+            config.binance,
+            liquidation_stream=liq_stream,
+            daily_context_provider=shared_cycle_client,
+        )
     )
     llm_client = DryRunOllamaClient() if use_mock else OllamaClient(config.layer2)
 
@@ -120,6 +131,7 @@ def build_runtime(
         dry_run=config.dry_run,
     )
     poller.paper_trader = paper_sim  # type: ignore[attr-defined]
+    poller.cycle_client = shared_cycle_client  # type: ignore[attr-defined]
     return poller, pipeline
 
 
@@ -225,6 +237,7 @@ def main(argv: list[str] | None = None) -> int:
             poller=poller,
             alert_manager=pipeline.layer3_manager,
             paper_trader=getattr(poller, "paper_trader", None),
+            cycle_client=getattr(poller, "cycle_client", None),
         )
         tg_bot.start()
 
@@ -234,6 +247,7 @@ def main(argv: list[str] | None = None) -> int:
     finally:
         if tg_bot is not None:
             tg_bot.stop()
+        poller.flush_providers()
         pipeline.close(wait=True)
     return 0
 

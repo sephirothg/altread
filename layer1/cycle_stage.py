@@ -17,9 +17,11 @@ from __future__ import annotations
 
 import json
 import logging
+import threading
 import time
 import urllib.parse
 import urllib.request
+import zlib
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass
@@ -43,11 +45,14 @@ _CYCLE_MULTIPLES: tuple[tuple[float, str], ...] = (
 
 @dataclass(slots=True)
 class CycleContext:
-    """90-day price range and 7-day OI context for one perp symbol."""
+    """90-day and 30-day price range, daily upper wick, and 7-day OI context for one perp symbol."""
 
     low_90d: float
     high_90d: float
     oi_change_7d_pct: float | None = None
+    low_30d: float | None = None
+    high_30d: float | None = None
+    daily_upper_wick_pct: float | None = None
 
 
 @dataclass(slots=True)
@@ -94,7 +99,15 @@ class LiveCycleDataClient(CycleDataClient):
         self._timeout = timeout_seconds
         self._ttl = ttl_seconds
         self._clock = clock
+        self._lock = threading.Lock()
         self._cache: dict[str, tuple[float, CycleContext | None]] = {}
+
+    def _effective_ttl(self, binance_symbol: str) -> float:
+        # Deterministic per-symbol jitter (+/-10%) prevents synchronized 14-coin cache expiry
+        if self._ttl <= 60.0:
+            return self._ttl
+        bucket = (zlib.crc32(binance_symbol.upper().encode("utf-8")) % 21) - 10
+        return self._ttl * (1.0 + bucket * 0.01)
 
     def _get_json(self, path: str, params: dict[str, Any]) -> Any:
         url = f"{self._base_url}{path}?{urllib.parse.urlencode(params)}"
@@ -104,9 +117,11 @@ class LiveCycleDataClient(CycleDataClient):
 
     def fetch_cycle_context(self, binance_symbol: str) -> CycleContext | None:
         now = self._clock()
-        cached = self._cache.get(binance_symbol)
-        if cached is not None and (now - cached[0]) < self._ttl:
-            return cached[1]
+        eff_ttl = self._effective_ttl(binance_symbol)
+        with self._lock:
+            cached = self._cache.get(binance_symbol)
+            if cached is not None and (now - cached[0]) < eff_ttl:
+                return cached[1]
 
         result: CycleContext | None = None
         try:
@@ -114,9 +129,22 @@ class LiveCycleDataClient(CycleDataClient):
                 "/fapi/v1/klines",
                 {"symbol": binance_symbol, "interval": "1d", "limit": 90},
             )
-            lows = [float(k[3]) for k in kl if len(k) >= 5 and float(k[3]) > 0]
-            highs = [float(k[2]) for k in kl if len(k) >= 5 and float(k[2]) > 0]
+            valid_kl = [k for k in kl if isinstance(k, list) and len(k) >= 5]
+            lows = [float(k[3]) for k in valid_kl if float(k[3]) > 0]
+            highs = [float(k[2]) for k in valid_kl if float(k[2]) > 0]
             if lows and highs:
+                recent30 = valid_kl[-30:]
+                lows30 = [float(k[3]) for k in recent30 if float(k[3]) > 0]
+                highs30 = [float(k[2]) for k in recent30 if float(k[2]) > 0]
+                low_30d = min(lows30) if lows30 else None
+                high_30d = max(highs30) if highs30 else None
+                upper_wick_pct: float | None = None
+                last_bar = valid_kl[-1]
+                o, h, c = float(last_bar[1]), float(last_bar[2]), float(last_bar[4])
+                if o > 0 and h > 0 and c > 0:
+                    body_top = max(o, c)
+                    upper_wick_pct = round(max(0.0, (h - body_top) / body_top * 100.0), 2)
+
                 oi_7d: float | None = None
                 try:
                     oi_hist = self._get_json(
@@ -136,12 +164,16 @@ class LiveCycleDataClient(CycleDataClient):
                     low_90d=min(lows),
                     high_90d=max(highs),
                     oi_change_7d_pct=oi_7d,
+                    low_30d=low_30d,
+                    high_30d=high_30d,
+                    daily_upper_wick_pct=upper_wick_pct,
                 )
         except Exception as exc:
             logger.debug("Cycle 90d context unavailable for %s: %s", binance_symbol, exc)
             result = cached[1] if cached is not None else None
 
-        self._cache[binance_symbol] = (now, result)
+        with self._lock:
+            self._cache[binance_symbol] = (now, result)
         return result
 
 

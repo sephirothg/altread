@@ -55,6 +55,13 @@ class MonitorPipeline:
             if async_dispatch
             else None
         )
+        # Dedicated P0 fast-lane prevents slow P1/P2 Ollama inference or PNG renders
+        # from head-of-line blocking urgent P0 escape alerts.
+        self._p0_executor: ThreadPoolExecutor | None = (
+            ThreadPoolExecutor(max_workers=1, thread_name_prefix="l2l3-p0-fast")
+            if async_dispatch
+            else None
+        )
 
     def _record_outcome(self, outcome: PipelineOutcome) -> None:
         with self._lock:
@@ -148,13 +155,21 @@ class MonitorPipeline:
                     )
                     return None
                 self._in_flight.add(key)
-            self._executor.submit(self._execute_downstream, event, key)
+            target_pool = (
+                self._p0_executor
+                if (event.priority.upper() == "P0" and self._p0_executor is not None)
+                else self._executor
+            )
+            target_pool.submit(self._execute_downstream, event, key)
             return None
 
         return self._execute_downstream(event)
 
     def close(self, *, wait: bool = True) -> None:
-        """Gracefully drain and shut down the async dispatch worker if enabled."""
+        """Gracefully drain and shut down async dispatch workers if enabled."""
+        if self._p0_executor is not None:
+            self._p0_executor.shutdown(wait=wait)
+            self._p0_executor = None
         if self._executor is not None:
             self._executor.shutdown(wait=wait)
             self._executor = None

@@ -145,21 +145,74 @@ class Layer2Analyzer(TriggerHandler):
             "smart_money_net_1h_usd": snap.smart_money_net_1h_usd,
             "smart_money_net_24h_usd": snap.smart_money_net_24h_usd,
         }
+        snap_compact = {
+            "price": snap.price,
+            "price_change_pct_24h": snap.price_change_pct_24h,
+            "quote_volume_24h": snap.quote_volume_24h,
+            "interval_volume": snap.interval_volume,
+            "open_interest": snap.open_interest,
+            "open_interest_value": snap.open_interest_value,
+            "long_short_ratio": snap.long_short_ratio,
+            "top_trader_long_short_ratio": snap.top_trader_long_short_ratio,
+            "taker_buy_sell_ratio": snap.taker_buy_sell_ratio,
+            "funding_rate": snap.funding_rate,
+            "liq_long_usd": snap.liq_long_usd,
+            "liq_short_usd": snap.liq_short_usd,
+            "low_30d": snap.low_30d,
+            "high_30d": snap.high_30d,
+            "daily_upper_wick_pct": snap.daily_upper_wick_pct,
+        }
+        anomalies_compact = [
+            {
+                "rule_name": hit.rule_name,
+                "metric": hit.metric,
+                "current_value": hit.current_value,
+                "threshold": hit.threshold,
+                "severity": hit.severity,
+                "description": hit.description,
+            }
+            for hit in event.anomalies
+        ]
+        risk_ctx = event.extra_context.get("risk_assessment") or snap.extra_signals.get("risk_assessment")
+        launch_ctx = event.extra_context.get("launch_assessment") or snap.extra_signals.get("launch_assessment")
+        cs_raw = snap.extra_signals.get("cycle_stage")
+        cs_compact = (
+            {
+                "stage_code": cs_raw.get("stage_code"),
+                "stage_label_zh": cs_raw.get("stage_label_zh"),
+                "mult_90d": cs_raw.get("mult_90d"),
+                "defense_price": cs_raw.get("defense_price"),
+                "next_milestone_price": cs_raw.get("next_milestone_price"),
+            }
+            if isinstance(cs_raw, dict)
+            else None
+        )
         payload = {
             "symbol": event.symbol,
             "binance_symbol": event.binance_symbol,
             "priority": event.priority,
             "triggered_at": event.triggered_at.isoformat(),
-            "layer1_anomalies": [hit.to_dict() for hit in event.anomalies],
+            "layer1_anomalies": anomalies_compact,
             "capital_flow_summary": capital_flow_summary,
-            "metrics_snapshot": snap.to_dict(),
-            "extra_context": event.extra_context,
-            "lookback_hours": self.config.lookback_hours,
-            "recent_context_items": [item.to_dict() for item in context_items],
+            "metrics_snapshot": snap_compact,
+            "metrics_delta": event.extra_context.get("metrics_delta") or {},
+            "smart_money_diagnosis": event.extra_context.get("smart_money_diagnosis") or {},
+            "risk_assessment": risk_ctx,
+            "launch_assessment": launch_ctx,
+            "cycle_stage": cs_compact,
+            "recent_context_items": [
+                {
+                    "source": item.source,
+                    "title": item.title,
+                    "summary": item.summary,
+                    "metadata": item.metadata,
+                }
+                for item in context_items
+            ],
         }
         return (
             "请评估以下第 1 层异动事件，并严格用简体中文返回 JSON（reason 与 summary 必须是通俗中文，禁止英文）：\n"
-            + json.dumps(payload, indent=2, ensure_ascii=False)
+            + json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
         )
 
     @staticmethod

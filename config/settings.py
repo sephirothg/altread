@@ -20,7 +20,7 @@ class BinanceConfig:
     base_url: str = "https://fapi.binance.com"
     api_key: str = ""
     timeout_seconds: float = 5.0
-    request_delay_ms: int = 100
+    request_delay_ms: int = 0
     ls_ratio_period: str = "5m"
 
 
@@ -147,7 +147,7 @@ class CrossExchangeConfig:
     critical_premium_pct: float = 8.0
     min_venue_vol_usd: float = 250000.0
     min_dex_vol_usd: float = 100000.0
-    cache_ttl_seconds: float = 90.0
+    cache_ttl_seconds: float = 120.0
     timeout_seconds: float = 8.0
     include_dex: bool = True
 
@@ -199,7 +199,7 @@ def load_config(env_path: str | Path = ".env") -> AppConfig:
             base_url=get_str("BINANCE_FUTURES_BASE_URL", "https://fapi.binance.com").rstrip("/"),
             api_key=get_str("BINANCE_API_KEY", ""),
             timeout_seconds=get_float("BINANCE_TIMEOUT_SECONDS", 5.0),
-            request_delay_ms=get_int("BINANCE_REQUEST_DELAY_MS", 100),
+            request_delay_ms=get_int("BINANCE_REQUEST_DELAY_MS", 0),
             ls_ratio_period=get_str("BINANCE_LS_RATIO_PERIOD", "5m"),
         ),
         layer1=Layer1Config(
@@ -265,7 +265,7 @@ def load_config(env_path: str | Path = ".env") -> AppConfig:
             critical_premium_pct=get_float("CROSS_EXCHANGE_CRITICAL_PREMIUM_PCT", 8.0),
             min_venue_vol_usd=get_float("CROSS_EXCHANGE_MIN_VENUE_VOL_USD", 250000.0),
             min_dex_vol_usd=get_float("CROSS_EXCHANGE_MIN_DEX_VOL_USD", 100000.0),
-            cache_ttl_seconds=get_float("CROSS_EXCHANGE_CACHE_TTL_SECONDS", 90.0),
+            cache_ttl_seconds=get_float("CROSS_EXCHANGE_CACHE_TTL_SECONDS", 120.0),
             timeout_seconds=get_float("CROSS_EXCHANGE_TIMEOUT_SECONDS", 8.0),
             include_dex=get_bool("CROSS_EXCHANGE_INCLUDE_DEX", True),
         ),

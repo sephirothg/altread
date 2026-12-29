@@ -58,6 +58,7 @@ class TelegramOnDemandBot:
         alert_manager: Layer3AlertManager,
         *,
         paper_trader: Any | None = None,
+        cycle_client: LiveCycleDataClient | None = None,
     ) -> None:
         self.config = config
         self.channel = channel
@@ -67,7 +68,7 @@ class TelegramOnDemandBot:
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
         self._offset: int | None = None
-        self._cycle_client = LiveCycleDataClient()
+        self._cycle_client = cycle_client or LiveCycleDataClient()
 
     def _is_allowed(self, chat_id: str) -> bool:
         allowed = {str(x).strip() for x in self.config.telegram_allowed_chat_ids if str(x).strip()}
@@ -190,21 +191,41 @@ class TelegramOnDemandBot:
                     else "L/S n/a"
                 )
             )
-            risk = self.poller.detector.risk_scorer.evaluate(
-                snap,
-                hist[:-1],
-                self.poller.config.thresholds.with_overrides(coin.threshold_overrides),
-            )
-            launch = self.poller.detector.launch_scorer.evaluate(
-                snap,
-                hist[:-1],
-                risk_assessment=risk.to_dict(),
-            )
-            tier_badge = "🚨P0" if risk.tier == "P0" else ("⚠️P1" if risk.tier == "P1" else "P2")
+            risk_cached = snap.extra_signals.get("risk_assessment")
+            if isinstance(risk_cached, dict) and "tier" in risk_cached and "score" in risk_cached:
+                risk_tier = str(risk_cached["tier"]).upper()
+                risk_score = int(risk_cached["score"])
+                risk_dict = risk_cached
+            else:
+                risk_obj = self.poller.detector.risk_scorer.evaluate(
+                    snap,
+                    hist[:-1],
+                    self.poller.config.thresholds.with_overrides(coin.threshold_overrides),
+                    coin=coin,
+                )
+                risk_tier = risk_obj.tier
+                risk_score = risk_obj.score
+                risk_dict = risk_obj.to_dict()
+
+            launch_cached = snap.extra_signals.get("launch_assessment")
+            if isinstance(launch_cached, dict) and "stage" in launch_cached:
+                l_stage = str(launch_cached["stage"])
+                l_conf = int(launch_cached.get("confidence_pct", launch_cached.get("score") or 0))
+            else:
+                launch_obj = self.poller.detector.launch_scorer.evaluate(
+                    snap,
+                    hist[:-1],
+                    risk_assessment=risk_dict,
+                    coin=coin,
+                )
+                l_stage = launch_obj.stage
+                l_conf = launch_obj.confidence_pct
+
+            tier_badge = "🚨P0" if risk_tier == "P0" else ("⚠️P1" if risk_tier == "P1" else "P2")
             launch_tag = (
-                f"｜🚀起飞{launch.confidence_pct}%" if launch.stage == "IGNITION" else (
-                    f"｜⚡首枪{launch.confidence_pct}%" if launch.stage == "PRE_LIFTOFF" else (
-                        "｜🧲蓄筹" if launch.stage == "BASE_WATCH" else ""
+                f"｜🚀起飞{l_conf}%" if l_stage == "IGNITION" else (
+                    f"｜⚡首枪{l_conf}%" if l_stage == "PRE_LIFTOFF" else (
+                        "｜🧲蓄筹" if l_stage == "BASE_WATCH" else ""
                     )
                 )
             )
@@ -233,7 +254,7 @@ class TelegramOnDemandBot:
                 if r24 >= 50_000.0:
                     outflow_tag = f"｜🔴24h出货{r24 / 10_000.0:.1f}万U"
             lines.append(
-                f"• {cmd_hint}  {snap.price:.6g} ({chg})｜{sm_ls}{oi_vol_s}｜{tier_badge}({risk.score}分){launch_tag}{outflow_tag}"
+                f"• {cmd_hint}  {snap.price:.6g} ({chg})｜{sm_ls}{oi_vol_s}｜{tier_badge}({risk_score}分){launch_tag}{outflow_tag}"
             )
         return "\n".join(lines)
 
@@ -325,14 +346,23 @@ class TelegramOnDemandBot:
                 lines.append(f"• {coin.symbol}：尚未完成首轮抓取")
                 continue
             snap = hist[-1]
-            risk = self.poller.detector.risk_scorer.evaluate(
-                snap,
-                hist[:-1],
-                self.poller.config.thresholds.with_overrides(coin.threshold_overrides),
-            )
-            badge = "🚨P0" if risk.tier == "P0" else ("⚠️P1" if risk.tier == "P1" else "✅P2")
-            detail = risk.summary_zh if risk.factors else "无显著派发/砸盘风险因子"
-            lines.append(f"• {coin.symbol} [{badge} · {risk.score}分]：{detail}")
+            risk_cached = snap.extra_signals.get("risk_assessment")
+            if isinstance(risk_cached, dict) and "tier" in risk_cached and "score" in risk_cached:
+                r_tier = str(risk_cached["tier"]).upper()
+                r_score = int(risk_cached["score"])
+                r_detail = str(risk_cached.get("summary_zh") or "") or "无显著派发/砸盘风险因子"
+            else:
+                risk = self.poller.detector.risk_scorer.evaluate(
+                    snap,
+                    hist[:-1],
+                    self.poller.config.thresholds.with_overrides(coin.threshold_overrides),
+                    coin=coin,
+                )
+                r_tier = risk.tier
+                r_score = risk.score
+                r_detail = risk.summary_zh if risk.factors else "无显著派发/砸盘风险因子"
+            badge = "🚨P0" if r_tier == "P0" else ("⚠️P1" if r_tier == "P1" else "✅P2")
+            lines.append(f"• {coin.symbol} [{badge} · {r_score}分]：{r_detail}")
         return "\n".join(lines)
 
     def _cmd_query_symbol_rich(self, raw_symbol: str) -> tuple[str, Path | None]:
@@ -368,11 +398,14 @@ class TelegramOnDemandBot:
                         pass
 
         effective_thresholds = self.poller.config.thresholds.with_overrides(coin.threshold_overrides)
-        risk = self.poller.detector.risk_scorer.evaluate(snapshot, history, effective_thresholds)
+        risk = self.poller.detector.risk_scorer.evaluate(
+            snapshot, history, effective_thresholds, coin=coin
+        )
         launch = self.poller.detector.launch_scorer.evaluate(
             snapshot,
             history,
             risk_assessment=risk.to_dict(),
+            coin=coin,
         )
         launch_dict = launch.to_dict()
         snapshot.extra_signals["launch_assessment"] = launch_dict
@@ -385,6 +418,7 @@ class TelegramOnDemandBot:
                 ctx,
                 microstructure=snapshot.extra_signals.get("microstructure"),
                 risk=risk.to_dict(),
+                coin=coin,
             ).to_dict()
             snapshot.extra_signals["cycle_stage"] = cs_dict
         else:
@@ -493,6 +527,17 @@ class TelegramOnDemandBot:
             return rest if rest.startswith("/") else f"/{rest}"
         return None
 
+    @staticmethod
+    def _parse_command(raw_text: str) -> tuple[str, list[str]] | None:
+        normalized = TelegramOnDemandBot._normalize_command_text(raw_text)
+        if not normalized:
+            return None
+        parts = normalized.split()
+        cmd_token = parts[0][1:]
+        if "@" in cmd_token:
+            cmd_token = cmd_token.split("@", 1)[0]
+        return cmd_token.strip().lower(), parts[1:]
+
     def _dispatch_with_media(
         self,
         chat_id: str | int,
@@ -503,16 +548,10 @@ class TelegramOnDemandBot:
     ) -> tuple[str | None, Path | None]:
         """Process one incoming command, returning (reply_text, optional_png_card)."""
         cid = str(chat_id).strip()
-        raw = self._normalize_command_text(text)
-        if not raw:
+        parsed = self._parse_command(text)
+        if parsed is None:
             return None, None
-
-        parts = raw.split()
-        cmd_token = parts[0][1:]
-        if "@" in cmd_token:
-            cmd_token = cmd_token.split("@", 1)[0]
-        cmd = cmd_token.strip().lower()
-        args = parts[1:]
+        cmd, args = parsed
 
         if cmd == "myid":
             return f"当前 Chat ID：`{cid}`", None
@@ -521,15 +560,61 @@ class TelegramOnDemandBot:
             logger.warning("Blocked unauthorized Telegram chat_id=%s cmd=/%s", cid, cmd)
             return f"该对话未在白名单中（Chat ID: `{cid}`），请联系管理员添加。", None
 
+        if cmd in {"start", "help"}:
+            if self.config.telegram_auto_subscribe and not self.channel.subscribers.is_subscribed(
+                cid, self.config.telegram_chat_ids
+            ):
+                self.channel.subscribers.subscribe(cid, label=chat_title, chat_type=chat_type)
+                logger.info("Auto-subscribed Telegram chat %s (%s)", cid, chat_title or chat_type)
+            subscribed = self.channel.subscribers.is_subscribed(cid, self.config.telegram_chat_ids)
+            return self._cmd_help(cid, subscribed), None
+
+        if cmd == "subscribe":
+            added = self.channel.subscribers.subscribe(cid, label=chat_title, chat_type=chat_type)
+            return (
+                (
+                    f"✅ 已订阅实时警报推送（Chat ID: `{cid}`）。\n"
+                    "现在你会实时收到 altcoin 异动与 P0/P1 风险警报，随时可发 /cati 或 /list 查询。"
+                    if added
+                    else f"本对话（`{cid}`）已在推送订阅列表中。"
+                ),
+                None,
+            )
+
+        if cmd == "unsubscribe":
+            removed = self.channel.subscribers.unsubscribe(cid)
+            return (
+                (
+                    f"🔕 已取消实时警报推送（Chat ID: `{cid}`）。你仍可随时使用 /s <币名> 手动查询。"
+                    if removed
+                    else f"本对话（`{cid}`）不在动态订阅列表中（若在 .env 的 TELEGRAM_CHAT_IDS 中请手动移除）。"
+                ),
+                None,
+            )
+
+        if cmd in {"list", "watch", "watchlist"}:
+            return self._cmd_list(), None
+
+        if cmd == "risk":
+            return self._cmd_risk(), None
+
+        if cmd in {"onchain", "chain", "oc"}:
+            return self._cmd_onchain(), None
+
+        if cmd in {"sim", "portfolio", "pnl"}:
+            if self.paper_trader is None:
+                return "当前未启用 1x 永续模拟实盘模块。", None
+            return self.paper_trader.format_telegram_report(), None
+
         if cmd in {"s", "status", "check", "q"}:
             if not args:
                 return "请指定币种，例如：`/s cati` 或直接发 `/cati`", None
             return self._cmd_query_symbol_rich(args[0])
 
-        if cmd not in {"start", "help", "subscribe", "unsubscribe", "list", "watch", "watchlist", "risk", "onchain", "chain", "oc", "sim", "portfolio", "pnl"} and _SYMBOL_RE.match(cmd):
+        if _SYMBOL_RE.match(cmd):
             return self._cmd_query_symbol_rich(cmd)
 
-        return self.handle_message(cid, text, chat_title=chat_title, chat_type=chat_type), None
+        return "未识别的命令。发 `/help` 查看用法，或直接发 `/币名`（如 `/cati`）查询实时状态。", None
 
     def handle_message(
         self,
@@ -540,86 +625,37 @@ class TelegramOnDemandBot:
         chat_type: str = "private",
     ) -> str | None:
         """Process one incoming Telegram text message and return reply text (or None)."""
-        cid = str(chat_id).strip()
-        raw = self._normalize_command_text(text)
-        if not raw:
-            return None
-
-        parts = raw.split()
-        cmd_token = parts[0][1:]
-        # Strip optional @BotUsername suffix in group chats (e.g. /cati@henryinthenight_bot)
-        if "@" in cmd_token:
-            cmd_token = cmd_token.split("@", 1)[0]
-        cmd = cmd_token.strip().lower()
-        args = parts[1:]
-
-        if cmd == "myid":
-            return f"当前 Chat ID：`{cid}`"
-
-        if not self._is_allowed(cid):
-            logger.warning("Blocked unauthorized Telegram chat_id=%s cmd=/%s", cid, cmd)
-            return f"该对话未在白名单中（Chat ID: `{cid}`），请联系管理员添加。"
-
-        if cmd in {"start", "help"}:
-            if self.config.telegram_auto_subscribe and not self.channel.subscribers.is_subscribed(
-                cid, self.config.telegram_chat_ids
-            ):
-                self.channel.subscribers.subscribe(cid, label=chat_title, chat_type=chat_type)
-                logger.info("Auto-subscribed Telegram chat %s (%s)", cid, chat_title or chat_type)
-            subscribed = self.channel.subscribers.is_subscribed(cid, self.config.telegram_chat_ids)
-            return self._cmd_help(cid, subscribed)
-
-        if cmd == "subscribe":
-            added = self.channel.subscribers.subscribe(cid, label=chat_title, chat_type=chat_type)
-            return (
-                f"✅ 已订阅实时警报推送（Chat ID: `{cid}`）。\n"
-                "现在你会实时收到 altcoin 异动与 P0/P1 风险警报，随时可发 /cati 或 /list 查询。"
-                if added
-                else f"本对话（`{cid}`）已在推送订阅列表中。"
-            )
-
-        if cmd == "unsubscribe":
-            removed = self.channel.subscribers.unsubscribe(cid)
-            return (
-                f"🔕 已取消实时警报推送（Chat ID: `{cid}`）。你仍可随时使用 /s <币名> 手动查询。"
-                if removed
-                else f"本对话（`{cid}`）不在动态订阅列表中（若在 .env 的 TELEGRAM_CHAT_IDS 中请手动移除）。"
-            )
-
-        if cmd in {"list", "watch", "watchlist"}:
-            return self._cmd_list()
-
-        if cmd == "risk":
-            return self._cmd_risk()
-
-        if cmd in {"onchain", "chain", "oc"}:
-            return self._cmd_onchain()
-
-        if cmd in {"sim", "portfolio", "pnl"}:
-            if self.paper_trader is None:
-                return "当前未启用 1x 永续模拟实盘模块。"
-            return self.paper_trader.format_telegram_report()
-
-        if cmd in {"s", "status", "check", "q"}:
-            if not args:
-                return "请指定币种，例如：`/s cati` 或直接发 `/cati`"
-            return self._cmd_query_symbol(args[0])
-
-        # Shorthand: /cati, /lab, /4, /btc, /sol -> query that symbol directly!
-        if _SYMBOL_RE.match(cmd):
-            return self._cmd_query_symbol(cmd)
-
-        return "未识别的命令。发 `/help` 查看用法，或直接发 `/币名`（如 `/cati`）查询实时状态。"
+        reply_text, _ = self._dispatch_with_media(
+            chat_id,
+            text,
+            chat_title=chat_title,
+            chat_type=chat_type,
+        )
+        return reply_text
 
     def _poll_loop(self) -> None:
         logger.info("Telegram on-demand bot listener started (long-polling)")
         self.channel.set_my_commands(_BOT_COMMANDS)
+        consecutive_errors = 0
 
         while not self._stop_event.is_set():
             try:
                 updates = self.channel.get_updates(offset=self._offset, timeout_seconds=25)
+                consecutive_errors = 0
             except Exception as exc:
-                logger.warning("Telegram getUpdates error (retrying in 5s): %s", exc)
+                consecutive_errors += 1
+                if consecutive_errors >= 3:
+                    logger.warning(
+                        "Telegram getUpdates error #%d (retrying in 5s): %s",
+                        consecutive_errors,
+                        exc,
+                    )
+                else:
+                    logger.debug(
+                        "Transient Telegram getUpdates error #%d (retrying in 5s): %s",
+                        consecutive_errors,
+                        exc,
+                    )
                 self._stop_event.wait(5.0)
                 continue
 

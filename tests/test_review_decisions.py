@@ -12,7 +12,7 @@ from scripts.review_decisions import (
     evaluate_decisions,
     load_decision_records,
     render_compact_markdown,
-    render_imessage_scorecard,
+    render_telegram_scorecard,
 )
 
 
@@ -118,7 +118,7 @@ class TestReviewDecisions(unittest.TestCase):
             self.assertIn("Top 5 False Positives", md)
             self.assertIn("Top 5 False Negatives", md)
 
-            sms = render_imessage_scorecard(graded, days=7, output_path=Path("logs/weekly_review.md"))
+            sms = render_telegram_scorecard(graded, days=7, output_path=Path("logs/weekly_review.md"))
             self.assertIn("【本地模型复盘·近7天】", sms)
             self.assertIn("胜率 50.0%", sms)
 

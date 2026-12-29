@@ -49,7 +49,14 @@ class CrossExchangeContextSource(ContextSource):
                 source="cross_exchange_spot",
                 title=f"Cross-exchange spot vs Binance perp basis for {event.symbol}",
                 summary=" | ".join(parts),
-                metadata=dict(cx),
+                metadata={
+                    "status": cx.get("status"),
+                    "lead_venue": lead_v,
+                    "lead_price": lead_p,
+                    "effective_premium_pct": eff,
+                    "spot_chg_1h_pct": cx.get("spot_chg_1h_pct"),
+                    "has_binance_spot": has_bn,
+                },
             )
         ]
 

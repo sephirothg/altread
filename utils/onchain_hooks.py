@@ -55,13 +55,21 @@ class OnChainContextSource(ContextSource):
                 f"external_in=${w24.get('external_inflow_usd', 0):,.0f}"
             )
 
+        compact_meta = {
+            "chain": sig.get("chain"),
+            "status_1h": sig.get("status_1h"),
+            "realized_1h_usd": sig.get("realized_1h_usd", sig.get("cex_inflow_usd")),
+            "redistributed_1h_usd": sig.get("redistributed_1h_usd"),
+            "realized_24h_usd": (w24.get("realized_usd") if isinstance(w24, dict) else sig.get("realized_24h_live_usd")),
+            "max_split_recipients": sig.get("max_split_recipients"),
+        }
         return [
             Layer2ContextItem(
                 source="onchain",
                 title=f"Live on-chain flow alert for {event.symbol}",
                 summary="; ".join(parts),
                 published_at=utc_now(),
-                metadata=sig,
+                metadata=compact_meta,
             )
         ]
 

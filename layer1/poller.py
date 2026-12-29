@@ -87,6 +87,14 @@ class Layer1Poller:
             len(coins),
             ", DRY-RUN" if self.dry_run else "",
         )
+        # Allow providers to batch-prefetch shared tables (e.g. CEX spot & DexScreener) once per cycle
+        for provider in self.hooks.signal_providers:
+            prepare_fn = getattr(provider, "prepare_cycle", None)
+            if callable(prepare_fn):
+                try:
+                    prepare_fn(coins)
+                except Exception:
+                    logger.debug("Signal provider '%s' prepare_cycle failed", provider.name, exc_info=True)
         triggers: list[TriggerEvent] = []
 
         def _fetch_coin(coin: CoinConfig) -> tuple[CoinConfig, Any | None]:
@@ -180,3 +188,15 @@ class Layer1Poller:
                     time.sleep(sleep_for)
         except KeyboardInterrupt:
             logger.info("Layer 1 poller stopped by user")
+        finally:
+            self.flush_providers()
+
+    def flush_providers(self) -> None:
+        """Flush any deferred provider persistence (e.g. throttled on-chain ledger)."""
+        for provider in self.hooks.signal_providers:
+            flush_fn = getattr(provider, "flush_ledger", None)
+            if callable(flush_fn):
+                try:
+                    flush_fn()
+                except Exception:
+                    logger.debug("Failed to flush provider '%s'", provider.name, exc_info=True)

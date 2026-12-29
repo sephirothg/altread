@@ -21,7 +21,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from config.watchlist import CoinConfig
-from layer1.adaptive import compute_adaptive_thresholds
+from layer1.adaptive import AdaptiveThresholds, compute_adaptive_thresholds
 from utils.models import MarketSnapshot
 
 
@@ -241,6 +241,7 @@ class LaunchScorer:
         *,
         risk_assessment: dict[str, Any] | None = None,
         coin: CoinConfig | None = None,
+        adaptive: AdaptiveThresholds | None = None,
     ) -> LaunchAssessment:
         """Compute 0-100% launch confidence, alert gate, and 1x-spot entry plan."""
         ms = snapshot.extra_signals.get("microstructure")
@@ -250,7 +251,7 @@ class LaunchScorer:
         oc = snapshot.extra_signals.get("onchain_flow")
         oc = oc if isinstance(oc, dict) else {}
         risk = risk_assessment if isinstance(risk_assessment, dict) else {}
-        adaptive = compute_adaptive_thresholds(snapshot, coin)
+        adaptive = adaptive or compute_adaptive_thresholds(snapshot, coin)
 
         # ------------------------------------------------------------------
         # 1) Hard Safety Veto: never call a long launch while distributing!

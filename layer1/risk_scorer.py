@@ -14,7 +14,7 @@ from typing import Any
 
 from config.settings import Layer1Thresholds
 from config.watchlist import CoinConfig
-from layer1.adaptive import compute_adaptive_thresholds
+from layer1.adaptive import AdaptiveThresholds, compute_adaptive_thresholds
 from utils.models import MarketSnapshot
 
 
@@ -87,11 +87,12 @@ class RiskScorer:
         thresholds: Layer1Thresholds,
         *,
         coin: CoinConfig | None = None,
+        adaptive: AdaptiveThresholds | None = None,
     ) -> RiskAssessment:
         factors: list[RiskFactorHit] = []
         prev = history[-1] if history else None
         oldest = history[0] if history else None
-        adaptive = compute_adaptive_thresholds(snapshot, coin)
+        adaptive = adaptive or compute_adaptive_thresholds(snapshot, coin)
 
         price_mult_30d = (
             snapshot.price / snapshot.low_30d

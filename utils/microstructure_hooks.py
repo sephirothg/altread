@@ -68,7 +68,14 @@ class MicrostructureContextSource(ContextSource):
                 source="microstructure",
                 title=f"Multi-timeframe microstructure & cycle stage for {event.symbol}",
                 summary=" | ".join(parts),
-                metadata={"microstructure": dict(ms), "cycle_stage": dict(cs) if isinstance(cs, dict) else {}},
+                metadata={
+                    "regime_4h": regime,
+                    "oi_to_24h_vol_ratio": oi_vol,
+                    "bar15m_classification": bar_cls,
+                    "oi_change_12h_pct": ms.get("oi_change_12h_pct"),
+                    "taker_sell_24h_usd": ms.get("taker_sell_24h_usd"),
+                    "cycle_stage": cs.get("stage_code") if isinstance(cs, dict) else None,
+                },
             )
         ]
 

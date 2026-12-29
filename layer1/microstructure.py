@@ -10,12 +10,15 @@ from __future__ import annotations
 
 import json
 import logging
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import zlib
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -23,10 +26,8 @@ from typing import Any
 from config.settings import Layer1Thresholds
 from config.watchlist import CoinConfig
 from layer1.adaptive import (
-    ATR_4H_CAP_PCT,
-    ATR_4H_FLOOR_PCT,
-    clamp,
     compute_adaptive_thresholds,
+    compute_bar15m_move_threshold,
     compute_median_atr_pct,
 )
 from layer1.extensions import AnomalyRule, SignalProvider
@@ -195,9 +196,18 @@ class LiveMicrostructureClient(MicrostructureDataClient):
         self._bar15m_ttl = bar15m_ttl_seconds
         self._stealth_ttl = stealth_ttl_seconds
         self._clock = clock
+        self._lock = threading.Lock()
+        self._pool = ThreadPoolExecutor(max_workers=6, thread_name_prefix="ms-http")
         self._regime_cache: dict[str, tuple[float, Regime4hMetrics | None]] = {}
         self._bar15m_cache: dict[str, tuple[float, Bar15mMetrics | None]] = {}
         self._stealth_cache: dict[str, tuple[float, Stealth12hMetrics | None]] = {}
+
+    @staticmethod
+    def _jittered_ttl(base_ttl: float, key: str) -> float:
+        if base_ttl <= 30.0:
+            return base_ttl
+        pct = ((zlib.crc32(key.encode("utf-8")) % 21) - 10) * 0.01
+        return base_ttl * (1.0 + pct)
 
     def _get_json(self, path: str, params: dict[str, Any]) -> Any:
         url = f"{self._base_url}{path}?{urllib.parse.urlencode(params)}"
@@ -207,9 +217,11 @@ class LiveMicrostructureClient(MicrostructureDataClient):
 
     def fetch_4h_regime(self, binance_symbol: str) -> Regime4hMetrics | None:
         now = self._clock()
-        cached = self._regime_cache.get(binance_symbol)
-        if cached is not None and (now - cached[0]) < self._regime_ttl:
-            return cached[1]
+        eff_ttl = self._jittered_ttl(self._regime_ttl, f"4h:{binance_symbol}")
+        with self._lock:
+            cached = self._regime_cache.get(binance_symbol)
+            if cached is not None and (now - cached[0]) < eff_ttl:
+                return cached[1]
         try:
             klines = self._get_json(
                 "/fapi/v1/klines",
@@ -217,7 +229,8 @@ class LiveMicrostructureClient(MicrostructureDataClient):
             )
             closes = [float(k[4]) for k in klines if len(k) >= 5 and float(k[4]) > 0]
             if len(closes) < 20:
-                self._regime_cache[binance_symbol] = (now, None)
+                with self._lock:
+                    self._regime_cache[binance_symbol] = (now, None)
                 return None
             last_close = closes[-1]
             ema20 = compute_ema(closes, 20)
@@ -330,28 +343,33 @@ class LiveMicrostructureClient(MicrostructureDataClient):
         except Exception as exc:
             logger.debug("4H regime fetch unavailable for %s: %s", binance_symbol, exc)
             result = cached[1] if cached is not None else None
-        self._regime_cache[binance_symbol] = (now, result)
+        with self._lock:
+            self._regime_cache[binance_symbol] = (now, result)
         return result
 
     def fetch_latest_15m_bar(self, binance_symbol: str) -> Bar15mMetrics | None:
         now = self._clock()
-        cached = self._bar15m_cache.get(binance_symbol)
-        if cached is not None and (now - cached[0]) < self._bar15m_ttl:
-            return cached[1]
+        eff_ttl = self._jittered_ttl(self._bar15m_ttl, f"15m:{binance_symbol}")
+        with self._lock:
+            cached = self._bar15m_cache.get(binance_symbol)
+            if cached is not None and (now - cached[0]) < eff_ttl:
+                return cached[1]
         try:
             klines = self._get_json(
                 "/fapi/v1/klines",
                 {"symbol": binance_symbol, "interval": "15m", "limit": 2},
             )
             if not isinstance(klines, list) or len(klines) < 2:
-                self._bar15m_cache[binance_symbol] = (now, None)
+                with self._lock:
+                    self._bar15m_cache[binance_symbol] = (now, None)
                 return None
             # klines[-2] is the most recently closed 15m bar
             bar = klines[-2]
             ts_ms = int(bar[0])
             o, h, l, c, qv = float(bar[1]), float(bar[2]), float(bar[3]), float(bar[4]), float(bar[7])
             if o <= 0 or l <= 0:
-                self._bar15m_cache[binance_symbol] = (now, None)
+                with self._lock:
+                    self._bar15m_cache[binance_symbol] = (now, None)
                 return None
             drop_from_open = (l - o) / o * 100.0
             body_pct = (c - o) / o * 100.0
@@ -374,25 +392,38 @@ class LiveMicrostructureClient(MicrostructureDataClient):
         except Exception as exc:
             logger.debug("15m bar fetch unavailable for %s: %s", binance_symbol, exc)
             result = cached[1] if cached is not None else None
-        self._bar15m_cache[binance_symbol] = (now, result)
+        with self._lock:
+            self._bar15m_cache[binance_symbol] = (now, result)
         return result
 
     def fetch_12h_stealth_metrics(self, binance_symbol: str) -> Stealth12hMetrics | None:
         now = self._clock()
-        cached = self._stealth_cache.get(binance_symbol)
-        if cached is not None and (now - cached[0]) < self._stealth_ttl:
-            return cached[1]
+        eff_ttl = self._jittered_ttl(self._stealth_ttl, f"12h:{binance_symbol}")
+        with self._lock:
+            cached = self._stealth_cache.get(binance_symbol)
+            if cached is not None and (now - cached[0]) < eff_ttl:
+                return cached[1]
         try:
-            klines = self._get_json(
+            f_kl = self._pool.submit(
+                self._get_json,
                 "/fapi/v1/klines",
                 {"symbol": binance_symbol, "interval": "1h", "limit": 25},
             )
-            oi_hist = self._get_json(
+            f_oi = self._pool.submit(
+                self._get_json,
                 "/futures/data/openInterestHist",
                 {"symbol": binance_symbol, "period": "1h", "limit": 14},
             )
+            f_ls = self._pool.submit(
+                self._get_json,
+                "/futures/data/globalLongShortAccountRatio",
+                {"symbol": binance_symbol, "period": "1h", "limit": 13},
+            )
+            klines = f_kl.result()
+            oi_hist = f_oi.result()
             if not isinstance(klines, list) or len(klines) < 13 or not isinstance(oi_hist, list) or len(oi_hist) < 12:
-                self._stealth_cache[binance_symbol] = (now, None)
+                with self._lock:
+                    self._stealth_cache[binance_symbol] = (now, None)
                 return None
             # Aggregate 24h futures taker sell metrics from the latest 24 completed 1h bars (0 extra API calls)
             (
@@ -408,7 +439,8 @@ class LiveMicrostructureClient(MicrostructureDataClient):
             hi = max(float(k[2]) for k in window)
             lo = min(float(k[3]) for k in window)
             if c_start <= 0 or lo <= 0:
-                self._stealth_cache[binance_symbol] = (now, None)
+                with self._lock:
+                    self._stealth_cache[binance_symbol] = (now, None)
                 return None
             px_chg = (c_end / c_start - 1.0) * 100.0
             range_pct = (hi - lo) / lo * 100.0
@@ -416,7 +448,8 @@ class LiveMicrostructureClient(MicrostructureDataClient):
             oi_start = float(oi_hist[-12].get("sumOpenInterestValue") or 0.0)
             oi_end = float(oi_hist[-1].get("sumOpenInterestValue") or 0.0)
             if oi_start <= 0 or oi_end <= 0:
-                self._stealth_cache[binance_symbol] = (now, None)
+                with self._lock:
+                    self._stealth_cache[binance_symbol] = (now, None)
                 return None
             oi_chg = (oi_end / oi_start - 1.0) * 100.0
             oi_chg_4h: float | None = None
@@ -429,10 +462,7 @@ class LiveMicrostructureClient(MicrostructureDataClient):
             ls_chg_4h: float | None = None
             ls_chg_12h: float | None = None
             try:
-                ls_hist = self._get_json(
-                    "/futures/data/globalLongShortAccountRatio",
-                    {"symbol": binance_symbol, "period": "1h", "limit": 13},
-                )
+                ls_hist = f_ls.result()
                 if isinstance(ls_hist, list) and len(ls_hist) >= 5:
                     ls_now = float(ls_hist[-1].get("longShortRatio") or 0.0)
                     ls_4h = float(ls_hist[-5].get("longShortRatio") or 0.0)
@@ -461,7 +491,8 @@ class LiveMicrostructureClient(MicrostructureDataClient):
         except Exception as exc:
             logger.debug("12h stealth metrics unavailable for %s: %s", binance_symbol, exc)
             result = cached[1] if cached is not None else None
-        self._stealth_cache[binance_symbol] = (now, result)
+        with self._lock:
+            self._stealth_cache[binance_symbol] = (now, result)
         return result
 
 
@@ -500,21 +531,22 @@ class MicrostructureSignalProvider(SignalProvider):
             elif oi_vol_ratio >= 1.2:
                 concentration_tier = "elevated"
 
-        # Priority #2: 4H Trend Regime + latest closed 15m bar (volatility-adaptive move floor)
-        regime_4h = self.client.fetch_4h_regime(coin.binance_symbol)
+        # Priority #2 & #1: Fetch 4H regime, 15m bar, and 12h stealth concurrently when live
+        if isinstance(self.client, LiveMicrostructureClient):
+            f_reg = self.client._pool.submit(self.client.fetch_4h_regime, coin.binance_symbol)
+            f_bar = self.client._pool.submit(self.client.fetch_latest_15m_bar, coin.binance_symbol)
+            f_stl = self.client._pool.submit(self.client.fetch_12h_stealth_metrics, coin.binance_symbol)
+            regime_4h = f_reg.result()
+            bar15m = f_bar.result()
+            stealth = f_stl.result()
+        else:
+            regime_4h = self.client.fetch_4h_regime(coin.binance_symbol)
+            bar15m = self.client.fetch_latest_15m_bar(coin.binance_symbol)
+            stealth = self.client.fetch_12h_stealth_metrics(coin.binance_symbol)
+
         atr_raw = regime_4h.atr_4h_pct if regime_4h is not None else None
-        atr_clamped = (
-            round(clamp(atr_raw, ATR_4H_FLOOR_PCT, ATR_4H_CAP_PCT), 2)
-            if atr_raw is not None and atr_raw > 0
-            else None
-        )
-        bar15m_move_thr = (
-            round(clamp(atr_clamped * 0.60, 2.2, 5.5), 2)
-            if atr_clamped is not None
-            else 3.0
-        )
+        atr_clamped, bar15m_move_thr = compute_bar15m_move_threshold(atr_raw)
         wick_floor = round(max(1.5, bar15m_move_thr * 0.65), 2)
-        bar15m = self.client.fetch_latest_15m_bar(coin.binance_symbol)
         bar15m_class = "none"
         if bar15m is not None:
             if (
@@ -525,9 +557,6 @@ class MicrostructureSignalProvider(SignalProvider):
                 bar15m_class = "shakeout_recovery"
             elif bar15m.body_pct <= -bar15m_move_thr and bar15m.recovery_ratio < 0.25:
                 bar15m_class = "solid_breakdown"
-
-        # Priority #1: 12h Stealth OI Compression
-        stealth = self.client.fetch_12h_stealth_metrics(coin.binance_symbol)
 
         out: dict[str, Any] = {
             "oi_to_24h_vol_ratio": oi_vol_ratio,

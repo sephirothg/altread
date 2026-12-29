@@ -32,6 +32,14 @@ def clamp(value: float, low: float, high: float) -> float:
     return max(low, min(high, value))
 
 
+def compute_bar15m_move_threshold(atr_raw_pct: float | None) -> tuple[float | None, float]:
+    """Single source of truth for clamped 4H ATR% and 15m shakeout/breakdown move threshold."""
+    if atr_raw_pct is not None and atr_raw_pct > 0:
+        atr_clamped = round(clamp(atr_raw_pct, ATR_4H_FLOOR_PCT, ATR_4H_CAP_PCT), 2)
+        return atr_clamped, round(clamp(atr_clamped * 0.60, 2.2, 5.5), 2)
+    return None, 3.0
+
+
 def compute_median_atr_pct(klines: Sequence[Sequence[Any]], *, period: int = 14) -> float | None:
     """Compute median True Range % across the last ``period`` closed bars.
 

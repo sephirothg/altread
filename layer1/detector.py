@@ -77,8 +77,9 @@ class AnomalyDetector:
             if hit is not None:
                 anomalies.append(hit)
 
+        adaptive = compute_adaptive_thresholds(snapshot, coin)
         risk = self.risk_scorer.evaluate(
-            snapshot, prior_snapshots, effective_thresholds, coin=coin
+            snapshot, prior_snapshots, effective_thresholds, coin=coin, adaptive=adaptive
         )
         onchain_sig = snapshot.extra_signals.get("onchain_flow")
         r1_usd = (
@@ -150,6 +151,7 @@ class AnomalyDetector:
             prior_snapshots,
             risk_assessment=risk_dict,
             coin=coin,
+            adaptive=adaptive,
         )
         launch_dict = launch.to_dict()
         snapshot.extra_signals["launch_assessment"] = launch_dict
@@ -254,11 +256,10 @@ class AnomalyDetector:
         ):
             effective_priority = "P1"
 
-        adaptive_dict = compute_adaptive_thresholds(snapshot, coin).to_dict()
+        adaptive_dict = adaptive.to_dict()
         extra_context = {
             "tags": list(coin.tags),
             "custom_metadata": dict(coin.custom_metadata),
-            "extra_signals": dict(snapshot.extra_signals),
             "metrics_delta": metrics_delta,
             "smart_money_diagnosis": sm_diag,
             "risk_assessment": risk_dict,

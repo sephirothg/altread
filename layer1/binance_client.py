@@ -10,6 +10,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import zlib
 from abc import ABC, abstractmethod
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
@@ -42,27 +43,39 @@ class BinanceFuturesClient(MarketDataClient):
         config: BinanceConfig,
         *,
         liquidation_stream: LiquidationStream | None = None,
+        daily_context_provider: Any | None = None,
     ) -> None:
         self.config = config
         self._base_url = config.base_url.rstrip("/")
         self._liquidation_stream = liquidation_stream
+        self._daily_context_provider = daily_context_provider
         # symbol -> (fetched_at_epoch, low_30d, high_30d, daily_upper_wick_pct)
+        self._cache_lock = threading.Lock()
         self._daily_ctx_cache: dict[str, tuple[float, float | None, float | None, float | None]] = {}
         # Batch caches for all-symbol Binance endpoints (cuts 24 calls/min -> 2 calls/min to prevent HTTP 429)
         self._batch_lock = threading.Lock()
         self._all_tickers_cache: tuple[float, dict[str, dict[str, Any]]] | None = None
         self._all_premium_cache: tuple[float, dict[str, dict[str, Any]]] | None = None
-        # 5m ratio & smart-money TTL cache (120s — 5m Binance ratios only update every 300s)
+        # 5m ratio & smart-money TTL cache (120s with per-symbol jitter — 5m ratios only update every 300s)
         self._ratio_cache: dict[tuple[str, str], tuple[float, Any]] = {}
         self._optional_timeout = min(float(config.timeout_seconds), 5.0)
-        self._fetch_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="binance-opt")
+        self._fetch_pool = ThreadPoolExecutor(max_workers=6, thread_name_prefix="binance-opt")
 
     def _safe_daily_context(self, symbol: str) -> tuple[float | None, float | None, float | None]:
-        """Fetch 30-day low/high and current daily upper-wick %, cached for 30 minutes."""
+        """Fetch 30-day low/high and current daily upper-wick %, reusing shared 90d cycle cache if wired."""
+        if self._daily_context_provider is not None:
+            try:
+                ctx = self._daily_context_provider.fetch_cycle_context(symbol)
+                if ctx is not None:
+                    return ctx.low_30d, ctx.high_30d, ctx.daily_upper_wick_pct
+            except Exception:
+                pass
+
         now = time.time()
-        cached = self._daily_ctx_cache.get(symbol)
-        if cached is not None and (now - cached[0]) < 1800:
-            return cached[1], cached[2], cached[3]
+        with self._cache_lock:
+            cached = self._daily_ctx_cache.get(symbol)
+            if cached is not None and (now - cached[0]) < 1800:
+                return cached[1], cached[2], cached[3]
 
         klines = self._safe_optional(
             "/fapi/v1/klines",
@@ -89,7 +102,8 @@ class BinanceFuturesClient(MarketDataClient):
                 body_top = max(o, c)
                 upper_wick_pct = round(max(0.0, (h - body_top) / body_top * 100.0), 2)
 
-        self._daily_ctx_cache[symbol] = (now, low_30d, high_30d, upper_wick_pct)
+        with self._cache_lock:
+            self._daily_ctx_cache[symbol] = (now, low_30d, high_30d, upper_wick_pct)
         return low_30d, high_30d, upper_wick_pct
 
     def _get_json(
@@ -170,12 +184,17 @@ class BinanceFuturesClient(MarketDataClient):
         fetcher: Any,
     ) -> Any:
         now = time.monotonic()
-        cached = self._ratio_cache.get(cache_key)
-        if cached is not None and (now - cached[0]) < ttl_seconds:
-            return cached[1]
+        # Deterministic per-key jitter (+/-12%) prevents 14-coin thundering herd on TTL expiry
+        jitter_pct = ((zlib.crc32(f"{cache_key[0]}:{cache_key[1]}".encode("utf-8")) % 25) - 12) * 0.01
+        eff_ttl = max(10.0, ttl_seconds * (1.0 + jitter_pct))
+        with self._cache_lock:
+            cached = self._ratio_cache.get(cache_key)
+            if cached is not None and (now - cached[0]) < eff_ttl:
+                return cached[1]
         val = fetcher()
         if val is not None:
-            self._ratio_cache[cache_key] = (now, val)
+            with self._cache_lock:
+                self._ratio_cache[cache_key] = (now, val)
             return val
         return cached[1] if cached is not None else None
 
@@ -431,7 +450,7 @@ class BinanceFuturesClient(MarketDataClient):
             liq_long_usd = liq.long_liq_usd
             liq_short_usd = liq.short_liq_usd
 
-        if self.config.request_delay_ms > 0:
+        if self.config.request_delay_ms > 0 and self._all_tickers_cache is None:
             time.sleep(self.config.request_delay_ms / 1000.0)
 
         return MarketSnapshot(

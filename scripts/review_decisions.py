@@ -8,7 +8,7 @@ consume minimal tokens.
 
 Usage:
     python scripts/review_decisions.py --days 7
-    python scripts/review_decisions.py --days 7 --send-imessage
+    python scripts/review_decisions.py --days 7 --send-telegram
     python scripts/review_decisions.py --mock
 """
 
@@ -384,13 +384,13 @@ def render_compact_markdown(
     return "\n".join(lines)
 
 
-def render_imessage_scorecard(
+def render_telegram_scorecard(
     graded: list[GradedDecision],
     *,
     days: int,
     output_path: Path,
 ) -> str:
-    """Build a crisp 5-line Chinese iMessage scorecard (0 cloud token)."""
+    """Build a crisp 5-line Chinese Telegram scorecard (0 cloud token)."""
     counts = Counter(g.grade for g in graded)
     tp, fp, fn, pending = counts["TP"], counts["FP"], counts["FN"], counts["PENDING"]
     passed = tp + fp
@@ -439,7 +439,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.send_telegram:
         cfg = load_config(".env")
-        summary_msg = render_imessage_scorecard(graded, days=args.days, output_path=args.output)
+        summary_msg = render_telegram_scorecard(graded, days=args.days, output_path=args.output)
         res = TelegramAlertChannel(cfg.layer3).send("REVIEW", summary_msg)
         print(f"Telegram scorecard delivery: delivered={res.delivered} | {res.detail}")
     return 0
