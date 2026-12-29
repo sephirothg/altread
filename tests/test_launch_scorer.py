@@ -729,57 +729,35 @@ class TestLaunchScorerAndOptimizations(unittest.TestCase):
         self.assertFalse(high_gls_ok.fake_breakout_trap)
         self.assertTrue(high_gls_ok.should_alert)
 
-    def test_v22_low_7d_close_avoids_single_wick_false_penalty_while_blocking_solid_chase(self) -> None:
+    def test_v22_low_7d_baseline_keeps_blocking_1_48x_chase_traps(self) -> None:
         scorer = LaunchScorer()
-        common_ms = {
-            "regime_4h": "bullish",
-            "ema_ribbon_gap_pct": 4.0,
-            "broke_7d_high": True,
-            "bar4h_open": 0.057,
-            "bar4h_close": 0.065,
-            "bar4h_change_pct": 14.0,
-            "bar4h_vol_mult_7d": 5.2,
-            "oi_change_4h_pct": 14.0,
-            "oi_change_12h_pct": 16.0,
-            "ls_change_4h_pct": -8.0,
-        }
-        # 1) One-off deep washout wick (low_7d=0.036 -> 1.58x) vs solid close low (low_7d_close=0.044 -> 1.30x)
-        # -> NO -20% overextension penalty, fires alert cleanly!
-        wick_case = scorer.evaluate(
+        # Even if low_7d_close yields 1.398x (< 1.40x), the true 7d low (1.488x >= 1.40x)
+        # must still trigger the -20% overextension penalty and block late top-chase alerts.
+        chase_trap = scorer.evaluate(
             _snap(
-                "SKYAI",
-                price=0.065,
-                long_short_ratio=1.15,
-                top_trader_ls=1.40,
-                ms={**common_ms, "low_7d": 0.036, "low_7d_close": 0.044},
+                "DEMO",
+                price=0.01082,
+                long_short_ratio=1.91,
+                top_trader_ls=1.60,
+                ms={
+                    "regime_4h": "bullish",
+                    "ema_ribbon_gap_pct": 9.0,
+                    "broke_7d_high": True,
+                    "low_7d": 0.00637,
+                    "low_7d_close": 0.00678,
+                    "bar4h_open": 0.00948,
+                    "bar4h_close": 0.01082,
+                    "bar4h_change_pct": 14.14,
+                    "bar4h_vol_mult_7d": 5.59,
+                    "oi_change_4h_pct": 10.56,
+                    "oi_change_12h_pct": 8.74,
+                    "ls_change_4h_pct": -7.0,
+                },
             )
         )
-        self.assertTrue(wick_case.should_alert)
-        self.assertNotIn("extended_above_7d_low", [f.code for f in wick_case.factors])
-
-        # 2) Multi-day solid climb (low_7d_close=0.037 -> 1.54x >= 1.40x) -> still applies -20% penalty!
-        solid_chase = scorer.evaluate(
-            _snap(
-                "CATI",
-                price=0.065,
-                long_short_ratio=1.15,
-                top_trader_ls=1.40,
-                ms={**common_ms, "low_7d": 0.036, "low_7d_close": 0.037},
-            )
-        )
-        self.assertIn("extended_above_7d_low", [f.code for f in solid_chase.factors])
-
-        # 3) Missing low_7d_close -> gracefully falls back to low_7d (0.036 -> 1.58x >= 1.40x)
-        fallback = scorer.evaluate(
-            _snap(
-                "CATI",
-                price=0.065,
-                long_short_ratio=1.15,
-                top_trader_ls=1.40,
-                ms={**common_ms, "low_7d": 0.036},
-            )
-        )
-        self.assertIn("extended_above_7d_low", [f.code for f in fallback.factors])
+        self.assertIn("extended_above_7d_low", [f.code for f in chase_trap.factors])
+        self.assertFalse(chase_trap.should_alert)
+        self.assertEqual(chase_trap.stage, "BASE_WATCH")
 
 
 if __name__ == "__main__":

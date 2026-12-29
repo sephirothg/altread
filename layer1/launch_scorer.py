@@ -337,8 +337,6 @@ class LaunchScorer:
         v24_vs_7d = _sf(ms.get("vol_24h_vs_7d_ratio"))
         washout_low = _sf(ms.get("washout_low_72h"))
         low_7d = _sf(ms.get("low_7d")) or washout_low
-        low_7d_close = _sf(ms.get("low_7d_close"))
-        low_7d_ref = low_7d_close if (low_7d_close is not None and low_7d_close > 0) else low_7d
         high_3d = _sf(ms.get("high_3d"))
         high_7d = _sf(ms.get("high_7d"))
         prior_24h_high = _sf(ms.get("prior_24h_high"))
@@ -716,16 +714,16 @@ class LaunchScorer:
         bar4h_open_px = _sf(ms.get("bar4h_open"))
         pre_bar_px = bar4h_open_px if (bar4h_open_px and bar4h_open_px > 0) else snapshot.price
         low_7d_mult: float | None = None
-        if low_7d_ref and low_7d_ref > 0:
-            low_7d_mult = pre_bar_px / low_7d_ref
+        if low_7d and low_7d > 0:
+            low_7d_mult = pre_bar_px / low_7d
             if low_7d_mult >= 1.65:
                 return LaunchAssessment(
                     stage="BASE_WATCH",
-                    stage_label_zh=f"位置偏高观察（距7日收盘低点{low_7d_mult:.2f}x，禁追顶）",
+                    stage_label_zh=f"位置偏高观察（距7日低点{low_7d_mult:.2f}x，禁追顶）",
                     confidence_pct=50,
                     score=50,
                     should_alert=False,
-                    summary_zh=f"起爆前已高于7日收盘低点{low_7d_mult:.2f}x（>=1.65x禁推追顶线），仅静默观察等待回踩",
+                    summary_zh=f"起爆前已高于7日低点{low_7d_mult:.2f}x（>=1.65x禁推追顶线），仅静默观察等待回踩",
                     entry_plan=self._build_spot_entry_plan("BASE_WATCH", snapshot, ms),
                     overextended_watch=True,
                 )
@@ -735,8 +733,8 @@ class LaunchScorer:
                     LaunchFactor(
                         code="extended_above_7d_low",
                         points=-20,
-                        label_zh=f"距7日收盘低点已涨{low_7d_mult:.2f}x(-20%)",
-                        detail=f"起爆前已高于7日收盘低点{low_7d_mult:.2f}x（>=1.40x偏高区），谨防追高透支",
+                        label_zh=f"距7日低点已涨{low_7d_mult:.2f}x(-20%)",
+                        detail=f"起爆前已高于7日低点{low_7d_mult:.2f}x（>=1.40x偏高区），谨防追高透支",
                     )
                 )
         if bar4h_chg is not None and bar4h_chg > 18.0:
