@@ -22,6 +22,18 @@ from utils.models import AlertDecision, Layer2Judgment, MarketSnapshot, TriggerE
 logger = logging.getLogger(__name__)
 
 
+_ISOLATED_1M_BASIC_RULES: frozenset[str] = frozenset(
+    {
+        "price_change",
+        "volume_spike",
+        "open_interest_spike",
+        "long_short_ratio",
+        "smart_money_proxy",
+    }
+)
+_CARD_PRIORITY_RULES: frozenset[str] = frozenset({"launch_pre_liftoff", "launch_ignition"})
+
+
 class Layer3AlertManager:
     """Evaluates final alert eligibility and dispatches high-value alerts.
 
@@ -122,6 +134,76 @@ class Layer3AlertManager:
         if (priority or "P2").upper() == "P0":
             return False
         return self.is_quiet_hours(now=now)
+
+    def should_render_card(self, event: TriggerEvent) -> bool:
+        """Decide whether to spend headless Chrome time rendering a 2x Retina PNG card.
+
+        - ``off``: never render PNG cards (all alerts use instant compact text).
+        - ``all``: render PNG cards for all live alerts.
+        - ``priority`` (default): render PNG cards ONLY for P0 escape alerts and
+          high-confidence launch alerts (PRE_LIFTOFF / IGNITION); routine P1/P2
+          push instantly as structured compact Chinese text.
+        """
+        mode = (self.config.cards_mode or "priority").strip().lower()
+        if mode == "off":
+            return False
+        if mode == "all":
+            return True
+        if (event.priority or "P2").upper() == "P0":
+            return True
+        hit_rules = {h.rule_name for h in event.anomalies}
+        return bool(hit_rules & _CARD_PRIORITY_RULES)
+
+    def is_suppressed_p2_noise(self, event: TriggerEvent) -> tuple[bool, str]:
+        """Tighten isolated 1-minute basic P2 pulses before Layer 2 Ollama to cut GPU waste.
+
+        NEVER suppresses:
+        - Any P0 or P1 event
+        - Any high-value structural / on-chain / cross-exchange / launch / funding / custom rule
+        - Multi-rule resonance (>= 2 simultaneous anomalies) or high-severity spikes
+        - Isolated P2 backed by Risk >= p2_min_risk_score, Launch >= p2_min_launch_confidence,
+          or active 1h on-chain realized selling >= $25k.
+        """
+        if not self.config.p2_noise_filter_enabled:
+            return False, ""
+        if (event.priority or "P2").upper() != "P2":
+            return False, ""
+        if len(event.anomalies) != 1:
+            return False, ""
+        hit = event.anomalies[0]
+        if hit.rule_name not in _ISOLATED_1M_BASIC_RULES:
+            return False, ""
+        if (hit.severity or "").lower() == "high":
+            return False, ""
+
+        risk = event.extra_context.get("risk_assessment") or event.snapshot.extra_signals.get("risk_assessment")
+        launch = event.extra_context.get("launch_assessment") or event.snapshot.extra_signals.get("launch_assessment")
+        # Require scorer context to be present so isolated synthetic unit tests without scorers stay predictable
+        if not isinstance(risk, dict) and not isinstance(launch, dict):
+            return False, ""
+
+        risk_score = int(risk.get("score") or 0) if isinstance(risk, dict) else 0
+        launch_conf = int(launch.get("confidence_pct", launch.get("score") or 0)) if isinstance(launch, dict) else 0
+        oc = event.snapshot.extra_signals.get("onchain_flow")
+        oc_r1 = (
+            float(oc.get("realized_1h_usd", oc.get("cex_inflow_usd") or 0.0))
+            if isinstance(oc, dict)
+            else 0.0
+        )
+        if (
+            risk_score >= self.config.p2_min_risk_score
+            or launch_conf >= self.config.p2_min_launch_confidence
+            or oc_r1 >= 25_000.0
+        ):
+            return False, ""
+
+        reason = (
+            f"Isolated P2 1m rule '{hit.rule_name}' suppressed before Layer 2 "
+            f"(risk={risk_score}<{self.config.p2_min_risk_score}, "
+            f"launch={launch_conf}%<{self.config.p2_min_launch_confidence}%, "
+            f"onchain_1h=${oc_r1:,.0f})."
+        )
+        return True, reason
 
     @staticmethod
     def _plain_chinese_anomaly(hit) -> str:
@@ -930,6 +1012,125 @@ class Layer3AlertManager:
                 lines.append(item)
         return lines
 
+    def format_text_alert(self, event: TriggerEvent, judgment: Layer2Judgment) -> str:
+        """Compact, mobile-friendly Chinese text-only alert for instant routine P1/P2 delivery.
+
+        Zero Chrome rendering latency while preserving trigger basis, dual-track 24h outflow,
+        risk/launch scores, key derivatives/spot/onchain snapshot, cycle stage, and watch points.
+        """
+        sentiment_map = {"bullish": "偏多", "bearish": "偏空", "neutral": "震荡", "unknown": "关注"}
+        direction = sentiment_map.get(judgment.sentiment, "关注")
+        tier = (event.priority or "P2").upper()
+        hit_rules = {h.rule_name for h in event.anomalies}
+        if tier == "P0":
+            header = f"【🚨 {event.symbol} 高危·疑似派发砸盘】"
+        elif "launch_ignition" in hit_rules:
+            header = f"【🚀 {event.symbol} 主升确认·高置信起飞买点】"
+        elif "launch_pre_liftoff" in hit_rules:
+            header = f"【⚡ {event.symbol} 即将起飞·首枪埋伏买点】"
+        elif tier == "P1":
+            header = f"【⚠️ {event.symbol} 拐点警惕·{direction}】"
+        elif "short_cost_breakout" in hit_rules:
+            header = f"【🚀 {event.symbol} 启动点火·打穿空头成本线】"
+        elif "milestone_cycle_multiple" in hit_rules or "milestone_90d_high" in hit_rules:
+            header = f"【🎯 {event.symbol} 触达阶段目标区】"
+        elif "shakeout_recovery" in hit_rules:
+            header = f"【⚡ {event.symbol} 疑似插针洗盘·V反收回】"
+        elif "stealth_oi_compression" in hit_rules:
+            header = f"【🔋 {event.symbol} 静默蓄力·大变盘前夕】"
+        else:
+            icon = "📈" if judgment.sentiment == "bullish" else ("📉" if judgment.sentiment == "bearish" else "🔔")
+            header = f"【{icon} {event.symbol} 异动·{direction}】"
+
+        snap = event.snapshot
+        delta = event.extra_context.get("metrics_delta") or {}
+        risk = event.extra_context.get("risk_assessment") or snap.extra_signals.get("risk_assessment") or {}
+        launch = event.extra_context.get("launch_assessment") or snap.extra_signals.get("launch_assessment") or {}
+        custom_meta = event.extra_context.get("custom_metadata")
+        has_oc_cfg = bool(custom_meta.get("onchain")) if isinstance(custom_meta, dict) else None
+
+        fetch_bj = snap.timestamp.astimezone(_TZ_BEIJING).strftime("%m-%d %H:%M BJ")
+        chg24 = f"（24h {snap.price_change_pct_24h:+.1f}%）" if snap.price_change_pct_24h is not None else ""
+        trigger_basis = self.format_trigger_basis_list(event.anomalies, snap)
+        trigger_line = f"⚡ 触发数值：{'；'.join(trigger_basis[:3])}" if trigger_basis else ""
+        outflow_line = self.format_24h_outflow_line(snap, has_onchain_config=has_oc_cfg)
+
+        lines: list[str] = [
+            header,
+            f"💰 现价：${snap.price:.6g}{chg24}｜{fetch_bj}",
+        ]
+        if trigger_line:
+            lines.append(trigger_line)
+        lines.append(outflow_line)
+        lines.append(f"🧠 结论：{judgment.reason.strip()}")
+
+        # Risk & launch telemetry
+        r_score = risk.get("score") if isinstance(risk, dict) else None
+        if r_score is not None and (tier in {"P0", "P1"} or int(r_score or 0) > 0):
+            r_sum = str(risk.get("summary_zh") or "").strip()
+            tail = f"：{r_sum}" if r_sum else ""
+            lines.append(f"▸ 风险等级：{tier}（综合风险分 {r_score}）{tail}")
+        launch_block = self.format_launch_entry_block(launch, show_base_watch=False).strip()
+        if launch_block:
+            lines.append(launch_block)
+
+        # Compact core derivatives / spot / on-chain summary
+        ref_px = snap.ref_minute_price or snap.price
+        oi_usd = snap.open_interest_value or (snap.open_interest * ref_px if ref_px > 0 else None)
+        oi_win = delta.get("oi_window_change_pct")
+        oi_win_m = delta.get("oi_window_minutes")
+        oi_delta_s = f"（{oi_win_m}m {oi_win:+.1f}%）" if (oi_win is not None and oi_win_m is not None) else ""
+        fr_s = f"{snap.funding_rate * 100.0:+.4f}%" if snap.funding_rate is not None else "n/a"
+        whale_ls = snap.smart_money_ls_ratio if snap.smart_money_ls_ratio is not None else snap.top_trader_long_short_ratio
+        w_ls_s = f"{whale_ls:.2f}" if whale_ls is not None else "n/a"
+        r_ls_s = f"{snap.long_short_ratio:.2f}" if snap.long_short_ratio is not None else "n/a"
+        tkr_s = f"{snap.taker_buy_sell_ratio:.2f}" if snap.taker_buy_sell_ratio is not None else "n/a"
+        sm1 = self._fmt_usd_compact(snap.smart_money_net_1h_usd, signed=True)
+        sm24 = self._fmt_usd_compact(snap.smart_money_net_24h_usd, signed=True)
+
+        lines.append("")
+        lines.append(f"📊 核心盘口：OI {self._fmt_usd_compact(oi_usd)}{oi_delta_s}｜费率 {fr_s}")
+        lines.append(f"• 多空/资金：巨鲸L/S {w_ls_s}｜散户 {r_ls_s}｜买卖比 {tkr_s}｜聪明钱 1h {sm1} / 24h {sm24}")
+
+        extra_bits: list[str] = []
+        ms = snap.extra_signals.get("microstructure")
+        if isinstance(ms, dict) and ms:
+            reg_map = {"bullish": "4H多头", "bearish": "4H空头", "neutral": "4H震荡"}
+            reg = reg_map.get(str(ms.get("regime_4h") or ""), "")
+            oi_v = ms.get("oi_to_24h_vol_ratio")
+            if reg:
+                extra_bits.append(reg)
+            if oi_v is not None:
+                extra_bits.append(f"控盘 {float(oi_v):.2f}x")
+            if ms.get("oi_change_12h_pct") is not None:
+                extra_bits.append(f"12h OI {float(ms['oi_change_12h_pct']):+.1f}%")
+        cx = snap.extra_signals.get("cross_exchange_spot")
+        if isinstance(cx, dict) and cx.get("status") not in (None, "unavailable"):
+            lead_v = str(cx.get("lead_venue") or "外所")
+            eff_p = float(cx.get("effective_premium_pct") or 0.0)
+            extra_bits.append(f"外所({lead_v})溢价 {eff_p:+.1f}%")
+        oc = snap.extra_signals.get("onchain_flow")
+        if isinstance(oc, dict) and oc:
+            r1 = float(oc.get("realized_1h_usd", oc.get("cex_inflow_usd") or 0.0))
+            if r1 > 0:
+                extra_bits.append(f"链上1h进所 {self._fmt_usd_compact(r1)}")
+        if extra_bits:
+            lines.append("• 结构/跨所：" + "｜".join(extra_bits))
+
+        cs = snap.extra_signals.get("cycle_stage")
+        if isinstance(cs, dict) and cs.get("stage_label_zh"):
+            lines.append(f"📍 阶段：{cs['stage_label_zh']}")
+            if cs.get("next_playbook_zh"):
+                lines.append(f"🔮 剧本：{cs['next_playbook_zh']}")
+
+        watch_points = self.build_plain_watch_points(snap, risk=risk, anomalies=event.anomalies)
+        if watch_points:
+            lines.append("👀 重点关注：")
+            for idx, pt in enumerate(watch_points[:2], 1):
+                lines.append(f"{idx}. {pt}")
+
+        return "\n".join(lines)
+
     def format_plain_caption(
         self,
         event: TriggerEvent,
@@ -1334,6 +1535,23 @@ class Layer3AlertManager:
         self._log_decision(event, None, decision)
         return decision
 
+    def skip_p2_noise(self, event: TriggerEvent, reason: str) -> AlertDecision:
+        """Record an isolated P2 1m noise suppression decision without calling Layer 2."""
+        decision = AlertDecision(
+            event_id=event.event_id,
+            symbol=event.symbol,
+            layer1_passed=event.has_anomalies,
+            layer2_passed=False,
+            cooldown_active=False,
+            cooldown_remaining_seconds=0.0,
+            alert_sent=False,
+            status="suppressed_p2_noise",
+            reason=reason,
+            priority=(event.priority or "P2").upper(),
+        )
+        self._log_decision(event, None, decision)
+        return decision
+
     def skip_in_cooldown(self, event: TriggerEvent) -> AlertDecision:
         """Record a cooldown suppression decision without running Layer 2."""
         tier = (event.priority or "P2").upper()
@@ -1461,7 +1679,12 @@ class Layer3AlertManager:
             self._log_decision(event, judgment, decision)
             return decision
 
-        message = self.format_alert_message(event, judgment)
+        use_card = self.should_render_card(event)
+        message = (
+            self.format_alert_message(event, judgment)
+            if use_card
+            else self.format_text_alert(event, judgment)
+        )
 
         if self.dry_run:
             if self.record_cooldown_in_dry_run:
@@ -1482,20 +1705,22 @@ class Layer3AlertManager:
             self._log_decision(event, judgment, decision)
             return decision
 
-        caption, trig_tags = self.format_plain_caption(event, judgment)
-        card_png = (
-            self.render_event_card(event, judgment, trig_tags)
-            if self.telegram_channel is not None
-            else None
-        )
         send_meta: dict[str, object] = {
             "event_id": event.event_id,
             "sentiment": judgment.sentiment,
             "priority": tier,
-            "card_caption": caption,
+            "delivery_mode": "card" if use_card else "text_only",
         }
-        if card_png is not None:
-            send_meta["card_image_path"] = str(card_png)
+        if use_card:
+            caption, trig_tags = self.format_plain_caption(event, judgment)
+            card_png = (
+                self.render_event_card(event, judgment, trig_tags)
+                if self.telegram_channel is not None
+                else None
+            )
+            send_meta["card_caption"] = caption
+            if card_png is not None:
+                send_meta["card_image_path"] = str(card_png)
 
         result = self.channel.send(
             event.symbol,

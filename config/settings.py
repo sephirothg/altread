@@ -113,8 +113,13 @@ class Layer3Config:
     quiet_hours_end_bj: int = 9
     cooldown_state_path: Path = Path("data/cooldown_state.json")
     decision_log_path: Path = Path("logs/decisions.jsonl")
+    cards_mode: str = "priority"  # "priority" (P0/launch/manual) | "all" | "off"
     cards_keep_latest: int = 15
     cards_max_age_hours: float = 24.0
+    paper_trading_enabled: bool = True
+    p2_noise_filter_enabled: bool = True
+    p2_min_risk_score: int = 2
+    p2_min_launch_confidence: int = 50
     telegram_enabled: bool = False
     telegram_bot_token: str = ""
     telegram_chat_ids: tuple[str, ...] = ()
@@ -231,8 +236,17 @@ def load_config(env_path: str | Path = ".env") -> AppConfig:
             quiet_hours_end_bj=get_int("QUIET_HOURS_END_BJ", 9),
             cooldown_state_path=Path(get_str("COOLDOWN_STATE_PATH", "data/cooldown_state.json")),
             decision_log_path=Path(get_str("DECISION_LOG_PATH", "logs/decisions.jsonl")),
+            cards_mode=(
+                get_str("CARDS_MODE", "priority").strip().lower()
+                if get_str("CARDS_MODE", "priority").strip().lower() in {"priority", "all", "off"}
+                else "priority"
+            ),
             cards_keep_latest=get_int("CARDS_KEEP_LATEST", 15),
             cards_max_age_hours=get_float("CARDS_MAX_AGE_HOURS", 24.0),
+            paper_trading_enabled=get_bool("PAPER_TRADING_ENABLED", True),
+            p2_noise_filter_enabled=get_bool("P2_NOISE_FILTER_ENABLED", True),
+            p2_min_risk_score=get_int("P2_MIN_RISK_SCORE", 2),
+            p2_min_launch_confidence=get_int("P2_MIN_LAUNCH_CONFIDENCE", 50),
             telegram_enabled=get_bool("TELEGRAM_ENABLED", False),
             telegram_bot_token=get_str("TELEGRAM_BOT_TOKEN", ""),
             telegram_chat_ids=_split_csv(get_str("TELEGRAM_CHAT_IDS", ""), ()),

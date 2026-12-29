@@ -13,7 +13,7 @@ from layer1.binance_client import MockMarketDataClient
 from layer1.poller import Layer1Poller
 from layer3.alert_manager import Layer3AlertManager
 from layer3.channels import AlertChannel, DeliveryResult
-from layer3.telegram import CompositeAlertChannel, TelegramAlertChannel, TelegramSubscriberStore
+from layer3.telegram import TelegramAlertChannel, TelegramSubscriberStore
 from layer3.telegram_bot import TelegramOnDemandBot
 
 
@@ -83,15 +83,6 @@ class TestTelegramIntegration(unittest.TestCase):
             res = ch.send("CATI", "Test alert message")
             self.assertTrue(res.delivered)
             self.assertEqual(sent_chats, ["111111", "222222"])
-
-    def test_composite_channel_broadcasts_to_telegram_and_imessage(self) -> None:
-        c1 = _StubChannel("telegram_bot", ok=True)
-        c2 = _StubChannel("imessage_webhook", ok=False)
-        comp = CompositeAlertChannel([c1, c2])
-        res = comp.send("LAB", "hello")
-        self.assertTrue(res.delivered)
-        self.assertEqual(c1.calls, ["LAB"])
-        self.assertEqual(c2.calls, ["LAB"])
 
     def test_on_demand_bot_commands_and_allowlist(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

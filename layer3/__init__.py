@@ -10,7 +10,6 @@ from layer3.paper_trader import (
     SimulatedTrade,
 )
 from layer3.telegram import (
-    CompositeAlertChannel,
     TelegramAlertChannel,
     TelegramSubscriberStore,
 )
@@ -18,7 +17,6 @@ from layer3.telegram_bot import TelegramOnDemandBot
 
 __all__ = [
     "AlertChannel",
-    "CompositeAlertChannel",
     "CooldownManager",
     "DeliveryResult",
     "Layer3AlertManager",

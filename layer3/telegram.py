@@ -383,32 +383,3 @@ class TelegramAlertChannel(AlertChannel):
             channel=self.name,
             detail="Telegram failed: " + "; ".join(err_list),
         )
-
-
-class CompositeAlertChannel(AlertChannel):
-    """Broadcasts an alert across multiple configured channels (e.g. Telegram + iMessage)."""
-
-    def __init__(self, channels: Sequence[AlertChannel]) -> None:
-        self.channels = list(channels)
-
-    @property
-    def name(self) -> str:
-        return "+".join(ch.name for ch in self.channels) or "composite_empty"
-
-    def send(
-        self,
-        symbol: str,
-        message: str,
-        *,
-        metadata: dict[str, Any] | None = None,
-    ) -> DeliveryResult:
-        if not self.channels:
-            return DeliveryResult(
-                delivered=False,
-                channel=self.name,
-                detail="No alert channels configured.",
-            )
-        results = [ch.send(symbol, message, metadata=metadata) for ch in self.channels]
-        any_ok = any(r.delivered for r in results)
-        details = " | ".join(f"{r.channel}: {r.detail}" for r in results)
-        return DeliveryResult(delivered=any_ok, channel=self.name, detail=details)

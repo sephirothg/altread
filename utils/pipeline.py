@@ -142,6 +142,14 @@ class MonitorPipeline:
             self._record_outcome(outcome)
             return outcome
 
+        # 2B) Isolated P2 1m noise suppression (saves local Ollama GPU without blocking P0/P1/launch/onchain)
+        suppressed_p2, p2_reason = self.layer3_manager.is_suppressed_p2_noise(event)
+        if suppressed_p2:
+            decision = self.layer3_manager.skip_p2_noise(event, p2_reason)
+            outcome = PipelineOutcome(event=event, judgment=None, decision=decision)
+            self._record_outcome(outcome)
+            return outcome
+
         # 3) Async non-blocking handoff (live daemon mode) vs synchronous (tests/--once)
         if self._executor is not None:
             key = (event.symbol.upper(), self.layer3_manager.event_bucket(event)[0])

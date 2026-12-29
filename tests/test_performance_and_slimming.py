@@ -392,5 +392,206 @@ class TestTierBPerformance(unittest.TestCase):
             pipe.close(wait=True)
 
 
+class TestTierCSlimmingControls(unittest.TestCase):
+    def test_c1_cards_mode_priority_all_and_off(self) -> None:
+        ev_p0 = TriggerEvent(
+            symbol="SKYAI",
+            binance_symbol="SKYAIUSDT",
+            snapshot=_sample_snap("SKYAI"),
+            anomalies=[AnomalyHit("risk_critical", "score", 7.0, 0.0, 5.0, "high", "p0")],
+            priority="P0",
+            extra_context={"risk_assessment": {"score": 7, "tier": "P0", "summary_zh": "高危"}},
+        )
+        ev_launch = TriggerEvent(
+            symbol="CATI",
+            binance_symbol="CATIUSDT",
+            snapshot=_sample_snap("CATI"),
+            anomalies=[AnomalyHit("launch_ignition", "conf", 90.0, 0.0, 85.0, "high", "ignition")],
+            priority="P1",
+            extra_context={"launch_assessment": {"stage": "IGNITION", "confidence_pct": 90}},
+        )
+        ev_p1_routine = TriggerEvent(
+            symbol="IDOL",
+            binance_symbol="IDOLUSDT",
+            snapshot=_sample_snap("IDOL"),
+            anomalies=[AnomalyHit("risk_pivot_warning", "score", 4.0, 0.0, 3.0, "medium", "p1")],
+            priority="P1",
+            extra_context={"risk_assessment": {"score": 4, "tier": "P1", "summary_zh": "拐点预警"}},
+        )
+        ev_p2 = TriggerEvent(
+            symbol="LAB",
+            binance_symbol="LABUSDT",
+            snapshot=_sample_snap("LAB"),
+            anomalies=[AnomalyHit("stealth_oi_compression", "oi12h", 18.0, 0.0, 15.0, "medium", "coil")],
+            priority="P2",
+        )
+
+        # Priority mode (default): ONLY P0 and launch render cards; routine P1/P2 are text_only
+        mgr_prio = Layer3AlertManager(
+            Layer3Config(cards_mode="priority", quiet_hours_enabled=False, decision_log_path=None),
+            cooldown_manager=CooldownManager(30),
+            channel=_RecordingChannel(),
+            dry_run=False,
+        )
+        self.assertTrue(mgr_prio.should_render_card(ev_p0))
+        self.assertTrue(mgr_prio.should_render_card(ev_launch))
+        self.assertFalse(mgr_prio.should_render_card(ev_p1_routine))
+        self.assertFalse(mgr_prio.should_render_card(ev_p2))
+
+        j_p1 = Layer2Judgment(ev_p1_routine.event_id, "IDOL", True, "高位正资费偏热，注意防回撤。", "bearish", 0.85)
+        mgr_prio.process(ev_p1_routine, j_p1)
+        sent_sym, sent_text, sent_meta = mgr_prio.channel.sent[-1]  # type: ignore[attr-defined]
+        self.assertEqual(sent_sym, "IDOL")
+        self.assertEqual(sent_meta.get("delivery_mode"), "text_only")
+        self.assertNotIn("card_image_path", sent_meta)
+        self.assertIn("📦 24h总出货：", sent_text)
+        self.assertIn("🧠 结论：", sent_text)
+        self.assertIn("📊 核心盘口：", sent_text)
+
+        # All mode: every tier renders cards
+        mgr_all = Layer3AlertManager(
+            Layer3Config(cards_mode="all", quiet_hours_enabled=False, decision_log_path=None),
+            dry_run=True,
+        )
+        self.assertTrue(mgr_all.should_render_card(ev_p1_routine))
+        self.assertTrue(mgr_all.should_render_card(ev_p2))
+
+        # Off mode: zero cards
+        mgr_off = Layer3AlertManager(
+            Layer3Config(cards_mode="off", quiet_hours_enabled=False, decision_log_path=None),
+            dry_run=True,
+        )
+        self.assertFalse(mgr_off.should_render_card(ev_p0))
+        self.assertFalse(mgr_off.should_render_card(ev_launch))
+
+    def test_c2_paper_trading_toggle_controls_simulator_wiring(self) -> None:
+        from config.settings import AppConfig, OnChainConfig
+        from main import build_runtime
+
+        with tempfile.TemporaryDirectory() as tmp:
+            wl = Path(tmp) / "coins.json"
+            wl.write_text('{"coins": [{"symbol": "LAB", "binance_symbol": "LABUSDT"}]}', encoding="utf-8")
+            cfg_off = AppConfig(
+                dry_run=True,
+                watchlist_path=wl,
+                onchain=OnChainConfig(enabled=False, ledger_state_path=None),
+                cross_exchange=CrossExchangeConfig(enabled=False),
+                layer3=Layer3Config(
+                    paper_trading_enabled=False,
+                    decision_log_path=None,
+                    cooldown_state_path=Path(tmp) / "cd.json",
+                ),
+            )
+            poller, pipe = build_runtime(cfg_off, use_mock=False, async_dispatch=False)
+            try:
+                self.assertIsNone(getattr(poller, "paper_trader", None))
+                self.assertIsNone(poller.on_snapshot)
+            finally:
+                # Stop background liquidation stream if started
+                liq = getattr(poller.market_client, "_liquidation_stream", None)
+                if liq is not None:
+                    liq.stop()
+                pipe.close(wait=True)
+
+    def test_c3_p2_noise_filter_suppresses_isolated_1m_pulse_but_keeps_real_signals(self) -> None:
+        l2_calls = 0
+
+        class _CountL2(TriggerHandler):
+            def handle_trigger(self, event: TriggerEvent) -> Layer2Judgment:
+                nonlocal l2_calls
+                l2_calls += 1
+                return Layer2Judgment(event.event_id, event.symbol, True, "确认有效", "bullish", 0.85)
+
+        channel = _RecordingChannel()
+        mgr = Layer3AlertManager(
+            Layer3Config(
+                quiet_hours_enabled=False,
+                decision_log_path=None,
+                p2_noise_filter_enabled=True,
+                p2_min_risk_score=2,
+                p2_min_launch_confidence=50,
+            ),
+            cooldown_manager=CooldownManager(30),
+            channel=channel,
+            dry_run=False,
+        )
+        pipe = MonitorPipeline(_CountL2(), mgr, async_dispatch=False)
+
+        # 1) Isolated P2 1m medium pulse with risk=0, launch=0, onchain=0 -> SUPPRESSED before L2!
+        ev_noise = TriggerEvent(
+            symbol="ZEST",
+            binance_symbol="ZESTUSDT",
+            snapshot=_sample_snap("ZEST"),
+            anomalies=[AnomalyHit("volume_spike", "vol", 3.1, 1.0, 3.0, "medium", "minor 1m vol")],
+            priority="P2",
+            extra_context={
+                "risk_assessment": {"score": 0, "tier": "P2"},
+                "launch_assessment": {"stage": "NONE", "confidence_pct": 0},
+            },
+        )
+        out_noise = pipe.handle_trigger(ev_noise)
+        assert out_noise is not None
+        self.assertEqual(out_noise.decision.status, "suppressed_p2_noise")
+        self.assertEqual(l2_calls, 0)
+
+        # 2) Same 1m rule backed by risk >= 2 -> PASSES to L2!
+        ev_risk_backed = TriggerEvent(
+            symbol="IDOL",
+            binance_symbol="IDOLUSDT",
+            snapshot=_sample_snap("IDOL"),
+            anomalies=[AnomalyHit("volume_spike", "vol", 3.5, 1.0, 3.0, "medium", "vol")],
+            priority="P2",
+            extra_context={
+                "risk_assessment": {"score": 2, "tier": "P2"},
+                "launch_assessment": {"stage": "NONE", "confidence_pct": 0},
+            },
+        )
+        out_rb = pipe.handle_trigger(ev_risk_backed)
+        assert out_rb is not None
+        self.assertEqual(out_rb.decision.status, "sent")
+        self.assertEqual(l2_calls, 1)
+
+        # 3) Same 1m rule backed by launch >= 50% -> PASSES to L2!
+        ev_launch_backed = TriggerEvent(
+            symbol="CATI",
+            binance_symbol="CATIUSDT",
+            snapshot=_sample_snap("CATI"),
+            anomalies=[AnomalyHit("price_change", "px", 3.5, 1.0, 3.0, "medium", "px")],
+            priority="P2",
+            extra_context={
+                "risk_assessment": {"score": 0, "tier": "P2"},
+                "launch_assessment": {"stage": "BASE_WATCH", "confidence_pct": 55},
+            },
+        )
+        out_lb = pipe.handle_trigger(ev_launch_backed)
+        assert out_lb is not None
+        self.assertEqual(out_lb.decision.status, "sent")
+        self.assertEqual(l2_calls, 2)
+
+        # 4) Structural rule (stealth_oi_compression) at P2 -> ALWAYS PASSES to L2!
+        ev_struct = TriggerEvent(
+            symbol="STAR",
+            binance_symbol="STARUSDT",
+            snapshot=_sample_snap("STAR"),
+            anomalies=[AnomalyHit("stealth_oi_compression", "oi12h", 18.0, 0.0, 15.0, "medium", "coil")],
+            priority="P2",
+            extra_context={
+                "risk_assessment": {"score": 0, "tier": "P2"},
+                "launch_assessment": {"stage": "BASE_WATCH", "confidence_pct": 30},
+            },
+        )
+        out_st = pipe.handle_trigger(ev_struct)
+        assert out_st is not None
+        self.assertEqual(out_st.decision.status, "sent")
+        self.assertEqual(l2_calls, 3)
+
+    def test_c5_composite_alert_channel_removed(self) -> None:
+        import layer3
+        import layer3.telegram as tg_mod
+
+        self.assertFalse(hasattr(layer3, "CompositeAlertChannel"))
+        self.assertFalse(hasattr(tg_mod, "CompositeAlertChannel"))
+
+
 if __name__ == "__main__":
     unittest.main()

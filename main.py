@@ -98,7 +98,7 @@ def build_runtime(
     )
 
     paper_sim: PaperTradingSimulator | None = None
-    if not use_mock:
+    if not use_mock and config.layer3.paper_trading_enabled:
         def _notify_paper_trade(trade: SimulatedTrade) -> None:
             if config.dry_run or layer3.telegram_channel is None:
                 return

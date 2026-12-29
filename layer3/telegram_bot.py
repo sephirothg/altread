@@ -477,9 +477,9 @@ class TelegramOnDemandBot:
             has_onchain_config=has_onchain_cfg,
         )
 
-        # Render 2x Retina PNG card when not in dry_run mock mode
+        # Render 2x Retina PNG card when not in dry_run mock mode and cards_mode != "off"
         png_path: Path | None = None
-        if not self.alert_manager.dry_run:
+        if not self.alert_manager.dry_run and (self.config.cards_mode or "priority").lower() != "off":
             try:
                 html_str, est_h = build_alert_card_html(
                     coin.symbol,
