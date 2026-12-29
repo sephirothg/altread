@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import tempfile
 import unittest
 from collections.abc import Sequence
+from pathlib import Path
 
 from config.settings import Layer1Thresholds, Layer3Config, OnChainConfig
 from config.watchlist import CoinConfig
@@ -108,18 +110,32 @@ class TestOnChainMonitor(unittest.TestCase):
         rule = OnChainAnomalyRule(cfg)
         coin = _idol_coin()
 
-        # Seed with a historical transfer -> warmup must NOT alert
+        # Seed with a historical transfer -> warmup immediately exposes window_24h display context
+        # (eliminating the 5m startup blind spot) while strictly NOT firing stale alerts or risk!
         client.transfers = [
             OnChainTransfer("tx_old", clock.t - 600, "0xwhale1", "0xc882b111a75c0c657fc507c04fbfcd2cc984f071", 20_000_000)
         ]
-        self.assertEqual(provider.collect(coin, _snap(), []), {})
+        warm_snap = _snap()
+        warm_sig = provider.collect(coin, warm_snap, [])
+        self.assertFalse(warm_sig["is_fresh_poll"])
+        self.assertTrue(warm_sig["is_warmup"])
+        self.assertEqual(warm_sig["new_tx_count"], 0)
+        self.assertEqual(warm_sig["realized_1h_usd"], 0.0)
+        self.assertEqual(warm_sig["realized_24h_live_usd"], 0.0)
+        self.assertAlmostEqual(warm_sig["window_24h"]["realized_usd"], 500_000.0)
+        warm_snap.extra_signals["onchain_flow"] = warm_sig
+        self.assertIsNone(rule.evaluate(warm_snap, [], Layer1Thresholds(), coin))
+        self.assertFalse(any(f.code.startswith("onchain_") for f in RiskScorer().evaluate(warm_snap, [], Layer1Thresholds()).factors))
 
-        # Within 300s throttle -> skipped
+        # Within 300s throttle -> returns cached non-fresh display summary without firing alerts
         clock.advance(60)
         client.transfers.append(
             OnChainTransfer("tx_new_cex", clock.t - 10, "0xwhale1", "0xc882b111a75c0c657fc507c04fbfcd2cc984f071", 15_000_000)
         )
-        self.assertEqual(provider.collect(coin, _snap(), []), {})
+        throttled_sig = provider.collect(coin, _snap(), [])
+        self.assertFalse(throttled_sig["is_fresh_poll"])
+        self.assertEqual(throttled_sig["new_tx_count"], 0)
+        self.assertAlmostEqual(throttled_sig["window_24h"]["realized_usd"], 500_000.0)
 
         # After 300s -> detects CEX inflow (15M IDOL = 0.3125% supply, ~$375k)
         clock.advance(250)
@@ -161,7 +177,7 @@ class TestOnChainMonitor(unittest.TestCase):
         coin = _idol_coin()
 
         # Warmup
-        self.assertEqual(provider.collect(coin, _snap(), []), {})
+        self.assertFalse(provider.collect(coin, _snap(), [])["is_fresh_poll"])
 
         # 1 sender splits 18M IDOL across 3 distinct new addresses
         clock.advance(65)
@@ -189,7 +205,7 @@ class TestOnChainMonitor(unittest.TestCase):
         coin = _idol_coin()
 
         # Warmup
-        self.assertEqual(provider.collect(coin, _snap(), []), {})
+        self.assertFalse(provider.collect(coin, _snap(), [])["is_fresh_poll"])
 
         # 1) Internal shuffle: watched whale1 -> watched whale2 ($250k) -> MUST NOT trigger dump alert!
         clock.advance(65)
@@ -229,7 +245,7 @@ class TestOnChainMonitor(unittest.TestCase):
         coin = _idol_coin()
 
         # Warmup
-        self.assertEqual(provider.collect(coin, _snap(), []), {})
+        self.assertFalse(provider.collect(coin, _snap(), [])["is_fresh_poll"])
 
         # Simulate 8 small CEX deposits of $20,000 each (each below $50k single-tx floor!), spaced 65m apart
         fired_hits = []
@@ -277,7 +293,7 @@ class TestOnChainMonitor(unittest.TestCase):
         rule = OnChainAnomalyRule(cfg)
         coin = _idol_coin()
 
-        self.assertEqual(provider.collect(coin, _snap(price=0.025), []), {})
+        self.assertFalse(provider.collect(coin, _snap(price=0.025), [])["is_fresh_poll"])
 
         # Whale rotates $100k to 2 external non-CEX wallets (NOT sold!)
         clock.advance(65)
@@ -308,7 +324,7 @@ class TestOnChainMonitor(unittest.TestCase):
         coin = _idol_coin()
 
         # Warmup
-        self.assertEqual(provider.collect(coin, _snap(price=0.025), []), {})
+        self.assertFalse(provider.collect(coin, _snap(price=0.025), [])["is_fresh_poll"])
 
         # 1) 20 unwatched retail swaps to PancakeSwap LP ($10k each = $200k) + one $80k MEV DEX swap
         #    + 10 small unwatched retail CEX deposits ($10k each = $100k) + small retail wallet transfers
@@ -368,7 +384,7 @@ class TestOnChainMonitor(unittest.TestCase):
         coin = _idol_coin()
 
         # Warmup
-        self.assertEqual(provider.collect(coin, _snap(price=0.025), []), {})
+        self.assertFalse(provider.collect(coin, _snap(price=0.025), [])["is_fresh_poll"])
 
         # Step 1: Watched whale1 rotates $100k to fresh wallet 0xchild_a -> auto-enrolled in 2-hop watch!
         clock.advance(65)
@@ -450,6 +466,57 @@ class TestOnChainMonitor(unittest.TestCase):
         self.assertAlmostEqual(rep.clustered_supply_pct, 31.0)
         self.assertIn("集群 #1", render_cluster_markdown(rep))
         self.assertIn("<svg", render_cluster_html(rep))
+
+    def test_ledger_atomic_persistence_survives_restart_and_prunes_stale(self) -> None:
+        """Persisted 24h ledger preserves window_24h across restarts without re-firing stale alerts."""
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger_path = Path(tmp) / "onchain_ledger.json"
+            clock = _FakeClock()
+            client = _FakeOnChainClient()
+            cfg = OnChainConfig(
+                enabled=True,
+                poll_interval_seconds=60,
+                large_transfer_usd_floor=50_000.0,
+            )
+            coin = _idol_coin()
+            rule = OnChainAnomalyRule(cfg)
+
+            p1 = OnChainSignalProvider(cfg, client=client, now_fn=clock, state_path=ledger_path)
+            p1.collect(coin, _snap(price=0.025), [])
+
+            # Live deposit of 10M IDOL ($250k) -> persisted to disk
+            clock.advance(65)
+            client.transfers = [
+                OnChainTransfer(
+                    "tx_persisted_1",
+                    clock.t - 10,
+                    "0xwhale1",
+                    "0xc882b111a75c0c657fc507c04fbfcd2cc984f071",
+                    10_000_000,
+                )
+            ]
+            sig1 = p1.collect(coin, _snap(price=0.025), [])
+            self.assertAlmostEqual(sig1["window_24h"]["realized_usd"], 250_000.0)
+            self.assertTrue(ledger_path.is_file())
+
+            # Simulate restart 2 hours later where RPC returns empty (e.g. high-tx token pushed old tx past limit)
+            clock.advance(2 * 3600)
+            client_restarted = _FakeOnChainClient()
+            client_restarted.transfers = []
+            p2 = OnChainSignalProvider(cfg, client=client_restarted, now_fn=clock, state_path=ledger_path)
+            s_re = _snap(price=0.025)
+            sig_re = p2.collect(coin, s_re, [])
+            self.assertFalse(sig_re["is_fresh_poll"])
+            self.assertEqual(sig_re["realized_1h_usd"], 0.0)
+            self.assertEqual(sig_re["realized_24h_live_usd"], 0.0)
+            self.assertAlmostEqual(sig_re["window_24h"]["realized_usd"], 250_000.0)
+            s_re.extra_signals["onchain_flow"] = sig_re
+            self.assertIsNone(rule.evaluate(s_re, [], Layer1Thresholds(), coin))
+
+            # Advance past 24h -> persisted entry prunes cleanly to 0
+            clock.advance(23 * 3600)
+            sig_exp = p2.collect(coin, _snap(price=0.025), [])
+            self.assertEqual(sig_exp["window_24h"]["realized_usd"], 0.0)
 
 
 if __name__ == "__main__":

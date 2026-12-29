@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import json
 import logging
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -34,6 +35,7 @@ from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
 from config.settings import Layer1Thresholds, OnChainConfig
@@ -712,6 +714,7 @@ class OnChainSignalProvider(SignalProvider):
         *,
         client: OnChainClient | None = None,
         now_fn: Callable[[], float] = time.time,
+        state_path: Path | None = None,
     ) -> None:
         self.config = config
         self.client = client or LiveOnChainClient(
@@ -719,14 +722,131 @@ class OnChainSignalProvider(SignalProvider):
             timeout_seconds=config.timeout_seconds,
         )
         self._now_fn = now_fn
+        self.state_path: Path | None = Path(state_path) if state_path is not None else None
+        self._state_lock = threading.Lock()
         self._last_poll_at: dict[str, float] = {}
         self._discovery_cache: dict[str, tuple[float, HolderDiscoveryResult]] = {}
         self._ledger: dict[str, dict[str, _LedgerRecord]] = {}
+        self._warmed_up: set[str] = set()
         self._last_summary: dict[str, dict[str, Any]] = {}
         # Dynamic 2-hop child wallet watch table: symbol -> {lower_addr: _Hop2WatchEntry}
         self._hop2_watched: dict[str, dict[str, _Hop2WatchEntry]] = {}
         self._hop2_ttl_seconds: float = 72 * 3600.0
         self._hop2_max_per_coin: int = 8
+        self._load_ledger()
+
+    def _load_ledger(self) -> None:
+        """Restore persisted rolling 24h transfer records (all marked warmup to prevent stale re-alerts)."""
+        if self.state_path is None or not self.state_path.exists():
+            return
+        try:
+            raw = json.loads(self.state_path.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict):
+                return
+            symbols_raw = raw.get("symbols")
+            if not isinstance(symbols_raw, dict):
+                return
+            cutoff_24h = self._now_fn() - 24 * 3600.0
+            loaded_total = 0
+            for sym, rows in symbols_raw.items():
+                if not isinstance(rows, list):
+                    continue
+                bucket: dict[str, _LedgerRecord] = {}
+                for row in rows:
+                    if not isinstance(row, dict):
+                        continue
+                    try:
+                        ts_sec = float(row["ts"])
+                        if ts_sec < cutoff_24h:
+                            continue
+                        tx_id = str(row["tx_id"])
+                        amt = float(row["amt"])
+                        if not tx_id or amt <= 0:
+                            continue
+                        tx = OnChainTransfer(
+                            tx_id=tx_id,
+                            timestamp_sec=ts_sec,
+                            from_addr=str(row.get("frm") or ""),
+                            to_addr=str(row.get("to") or ""),
+                            amount_tokens=amt,
+                            from_label=str(row.get("fl") or ""),
+                            to_label=str(row.get("tl") or ""),
+                        )
+                        seen_px = float(row.get("px") or 0.0)
+                        bucket[tx_id] = _LedgerRecord(tx=tx, seen_price=seen_px, is_warmup=True)
+                    except (KeyError, TypeError, ValueError):
+                        continue
+                if bucket:
+                    self._ledger[str(sym)] = bucket
+                    loaded_total += len(bucket)
+            if loaded_total > 0:
+                logger.info(
+                    "Loaded %d persisted 24h on-chain transfer(s) across %d symbol(s) from %s",
+                    loaded_total,
+                    len(self._ledger),
+                    self.state_path,
+                )
+        except (OSError, json.JSONDecodeError, ValueError, TypeError) as exc:
+            logger.warning("Failed to load on-chain ledger from %s: %s", self.state_path, exc)
+
+    def _save_ledger(self, now: float) -> None:
+        """Atomically persist pruned 24h transfer ledger to disk (OneDrive-safe replace)."""
+        if self.state_path is None:
+            return
+        cutoff_24h = now - 24 * 3600.0
+        with self._state_lock:
+            symbols_payload: dict[str, list[dict[str, Any]]] = {}
+            for sym, bucket in self._ledger.items():
+                rows: list[dict[str, Any]] = []
+                for rec in bucket.values():
+                    if rec.tx.timestamp_sec < cutoff_24h or rec.tx.amount_tokens <= 0:
+                        continue
+                    rows.append(
+                        {
+                            "tx_id": rec.tx.tx_id,
+                            "ts": round(rec.tx.timestamp_sec, 3),
+                            "frm": rec.tx.from_addr,
+                            "to": rec.tx.to_addr,
+                            "amt": rec.tx.amount_tokens,
+                            "fl": rec.tx.from_label,
+                            "tl": rec.tx.to_label,
+                            "px": rec.seen_price,
+                        }
+                    )
+                if rows:
+                    rows.sort(key=lambda r: float(r["ts"]))
+                    symbols_payload[sym] = rows
+
+            payload = {
+                "version": 1,
+                "updated_at": round(now, 3),
+                "symbols": symbols_payload,
+            }
+            raw_text = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+            try:
+                self.state_path.parent.mkdir(parents=True, exist_ok=True)
+            except OSError as exc:
+                logger.warning("Failed to create directory for on-chain ledger %s: %s", self.state_path, exc)
+                return
+
+            tmp = self.state_path.with_suffix(".tmp")
+            for attempt in range(3):
+                try:
+                    tmp.write_text(raw_text, encoding="utf-8")
+                    tmp.replace(self.state_path)
+                    return
+                except PermissionError:
+                    if attempt < 2:
+                        time.sleep(0.05 * (attempt + 1))
+                    else:
+                        try:
+                            self.state_path.write_text(raw_text, encoding="utf-8")
+                            return
+                        except OSError as exc:
+                            logger.warning("Failed to persist on-chain ledger %s: %s", self.state_path, exc)
+                except OSError as exc:
+                    logger.warning("Failed to persist on-chain ledger %s: %s", self.state_path, exc)
+                    return
 
     @property
     def name(self) -> str:
@@ -1020,11 +1140,12 @@ class OnChainSignalProvider(SignalProvider):
         price = snapshot.price if snapshot.price > 0 else 0.0
         last_poll = self._last_poll_at.get(coin.symbol)
 
-        # Between 5m polls: return the cached rolling summary (if post-warmup) so RiskScorer
-        # and cards never go blind for 4 out of every 5 minutes.
+        # Between 5m polls: return the cached rolling summary (including warmup 24h display
+        # context) so cards/alerts never have a 5m blind window, while is_fresh_poll=False
+        # and new_tx_count=0 strictly prevent duplicate or warmup alert firing.
         if last_poll is not None and (now - last_poll) < self.config.poll_interval_seconds:
             cached_summary = self._last_summary.get(coin.symbol)
-            if cached_summary and cached_summary.get("_post_warmup"):
+            if cached_summary:
                 out = dict(cached_summary)
                 out["is_fresh_poll"] = False
                 out["new_tx_count"] = 0
@@ -1055,13 +1176,18 @@ class OnChainSignalProvider(SignalProvider):
 
         cutoff_24h = now - 24 * 3600
 
-        # Warmup on first observation: seed rolling 24h ledger silently without firing stale startup alerts
-        if coin.symbol not in self._ledger:
-            ledger: dict[str, _LedgerRecord] = {}
+        # Warmup on first observation: merge persisted + fetched 24h ledger silently,
+        # expose window_24h display context immediately (is_fresh_poll=False, new_tx_count=0)
+        # while strictly preventing stale startup alerts (live 1h/24h stay 0).
+        if coin.symbol not in self._warmed_up:
+            ledger = self._ledger.setdefault(coin.symbol, {})
             for tx in transfers:
-                if tx.timestamp_sec >= cutoff_24h:
+                if tx.timestamp_sec >= cutoff_24h and tx.tx_id not in ledger:
                     ledger[tx.tx_id] = _LedgerRecord(tx=tx, seen_price=price, is_warmup=True)
-            self._ledger[coin.symbol] = ledger
+            stale_ids = [tid for tid, rec in ledger.items() if rec.tx.timestamp_sec < cutoff_24h]
+            for tid in stale_ids:
+                del ledger[tid]
+            self._warmed_up.add(coin.symbol)
             summary = self._build_payload(
                 chain=chain,
                 symbol=coin.symbol,
@@ -1074,8 +1200,10 @@ class OnChainSignalProvider(SignalProvider):
                 new_tx_count=0,
                 is_fresh_poll=False,
             )
+            summary["is_warmup"] = True
             summary["_post_warmup"] = False
             self._last_summary[coin.symbol] = summary
+            self._save_ledger(now)
             # Stagger each coin's post-warmup refresh across deterministic 60s buckets
             # so all watchlist coins do not hit EVM/TON RPCs in the exact same cycle.
             if self.config.poll_interval_seconds >= 120:
@@ -1092,9 +1220,9 @@ class OnChainSignalProvider(SignalProvider):
                 len(dex_set),
                 len(ledger),
             )
-            return {}
+            return dict(summary)
 
-        ledger = self._ledger[coin.symbol]
+        ledger = self._ledger.setdefault(coin.symbol, {})
         new_count = 0
         for tx in transfers:
             if tx.tx_id not in ledger and tx.timestamp_sec >= cutoff_24h:
@@ -1118,8 +1246,11 @@ class OnChainSignalProvider(SignalProvider):
             new_tx_count=new_count,
             is_fresh_poll=True,
         )
+        summary["is_warmup"] = False
         summary["_post_warmup"] = True
         self._last_summary[coin.symbol] = summary
+        if new_count > 0 or stale_ids:
+            self._save_ledger(now)
         return summary
 
 

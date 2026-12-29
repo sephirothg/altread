@@ -23,10 +23,10 @@
 
 Every downstream consumer (`risk_scorer.py`, `launch_scorer.py`, `detector.py`, `cycle_stage.py`, `analyzer.py`, `alert_manager.py`, `card_renderer.py`, `telegram_bot.py`, `paper_trader.py`) **MUST** read these exact keys (enforced by `tests/test_launch_scorer.py::test_provider_key_contract_end_to_end`):
 
-1. **`"onchain_flow"`** (`OnChainSignalProvider.name`):
-   * `chain`, `is_fresh_poll`, `new_tx_count`, `total_supply`, `fdv_usd`, `status_1h`, `note_1h`
-   * 1h metrics: `realized_1h_usd`, `realized_1h_pct`, `cex_inflow_usd`, `cex_inflow_pct`, `dex_sell_1h_usd`, `redistributed_1h_usd`, `external_inflow_1h_usd`, `internal_shuffle_1h_usd`, `max_split_recipients`, `max_split_pct`, `max_split_usd`
-   * 24h rolling ledger: `realized_24h_live_usd`, `redistributed_24h_live_usd`, `window_24h: {realized_usd, redistributed_usd, external_inflow_usd, internal_shuffle_usd, dist_avg_price, dist_price_note}`
+1. **`"onchain_flow"`** (`OnChainSignalProvider.name`, persisted atomically to `data/onchain_ledger.json` in live mode):
+   * `chain`, `is_fresh_poll`, `is_warmup`, `new_tx_count`, `watched_count`, `hop2_watched_count`, `total_supply`, `fdv_usd`, `status_1h`, `note_1h`
+   * 1h metrics (alert-eligible, excludes warmup): `realized_1h_usd`, `realized_1h_pct`, `hop2_realized_1h_usd`, `cex_inflow_usd`, `cex_inflow_pct`, `dex_sell_1h_usd`, `redistributed_1h_usd`, `external_inflow_1h_usd`, `internal_shuffle_1h_usd`, `max_split_recipients`, `max_split_pct`, `max_split_usd`
+   * 24h rolling ledger (exposed immediately after warmup with `is_fresh_poll=False` so alerts/cards have zero 5m blind window): `realized_24h_live_usd`, `realized_24h_live_pct`, `hop2_realized_24h_live_usd`, `redistributed_24h_live_usd`, `external_inflow_24h_live_usd`, `window_24h: {realized_usd, realized_tokens, realized_pct, cex_inflow_usd, cex_inflow_tokens, dex_sell_usd, hop2_realized_usd, redistributed_usd, redistributed_tokens, redistributed_pct, external_inflow_usd, internal_shuffle_usd, dist_avg_price, dist_price_note}`
 2. **`"cross_exchange_spot"`** (`CrossExchangeSignalProvider.name`):
    * `status` (`"normal" | "warn" | "critical" | "unavailable"`), `has_binance_spot`, `active_venues`, `external_spot_vol_24h_usd`
    * `lead_venue`, `lead_price`, `lead_premium_pct`, `effective_premium_pct`, `worst_major_venue`, `worst_major_premium_pct`
@@ -35,7 +35,7 @@ Every downstream consumer (`risk_scorer.py`, `launch_scorer.py`, `detector.py`, 
    * Concentration: `oi_to_24h_vol_ratio`, `peak_oi_to_24h_vol_ratio`, `concentration_tier`
    * 4H regime, volatility & 7d breakout: `regime_4h` (`"bullish" | "neutral" | "bearish"`), `ema20_4h`, `ema50_4h`, `ema_ribbon_gap_pct`, `atr_4h_pct`, `atr_4h_clamped_pct`, `washout_low_72h`, `prior_24h_high`, `high_3d`, `high_7d`, `low_7d`, `bar4h_open/high/low/close/quote_vol/change_pct/vol_mult/vol_mult_7d`, `vol_24h_vs_7d_ratio`, `broke_3d_high`, `broke_7d_high`
    * 15m candle: `bar15m_classification` (`"none" | "shakeout_recovery" | "solid_breakdown"`), `bar15m_drop_from_open_pct`, `bar15m_body_pct`, `bar15m_lower_wick_pct`, `bar15m_recovery_ratio`
-   * 4h/12h shifts: `px_change_12h_pct`, `range_12h_pct`, `oi_change_4h_pct`, `oi_change_12h_pct`, `ls_change_4h_pct`, `ls_change_12h_pct`
+   * 4h/12h shifts & 24h futures taker sell (aggregated from 24 closed 1h klines, 0 extra API calls): `px_change_12h_pct`, `range_12h_pct`, `oi_change_4h_pct`, `oi_change_12h_pct`, `ls_change_4h_pct`, `ls_change_12h_pct`, `taker_sell_24h_usd`, `taker_sell_24h_tokens`, `taker_net_24h_usd`, `taker_sell_share_24h_pct`
 4. **`"cycle_stage"`** (`CycleStageSignalProvider.name`):
    * `stage_code`, `stage_label_zh`, `mult_90d`, `defense_price`, `next_milestone_price`, `capital_action_zh`, `next_playbook_zh`
 5. **Attached by `AnomalyDetector.evaluate()`**:

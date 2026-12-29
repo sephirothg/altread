@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 from config.settings import OnChainConfig
 from layer1.onchain import OnChainAnomalyRule, OnChainClient, OnChainSignalProvider
 from layer2.extensions import ContextSource
 from utils.extension_hooks import ExtensionHookBundle
 from utils.models import Layer2ContextItem, TriggerEvent, utc_now
+
+_UNSET = object()
 
 
 class OnChainContextSource(ContextSource):
@@ -66,11 +70,19 @@ def build_onchain_hook_bundle(
     config: OnChainConfig,
     *,
     client: OnChainClient | None = None,
+    state_path: Path | None | object = _UNSET,
 ) -> ExtensionHookBundle:
     """Create the complete Layer 1 + Layer 2 on-chain monitoring extension bundle."""
+    resolved_state_path = config.ledger_state_path if state_path is _UNSET else state_path
     return ExtensionHookBundle(
         name="onchain_flow_monitor",
-        layer1_signal_providers=[OnChainSignalProvider(config, client=client)],
+        layer1_signal_providers=[
+            OnChainSignalProvider(
+                config,
+                client=client,
+                state_path=resolved_state_path,  # type: ignore[arg-type]
+            )
+        ],
         layer1_rules=[OnChainAnomalyRule(config)],
         layer2_context_sources=[OnChainContextSource()],
     )

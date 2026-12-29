@@ -139,6 +139,7 @@ class OnChainConfig:
     timeout_seconds: float = 12.0
     alchemy_api_key: str = ""
     etherscan_api_key: str = ""
+    ledger_state_path: Path | None = Path("data/onchain_ledger.json")
 
 
 @dataclass(slots=True)
@@ -258,6 +259,9 @@ def load_config(env_path: str | Path = ".env") -> AppConfig:
             timeout_seconds=get_float("ONCHAIN_TIMEOUT_SECONDS", 12.0),
             alchemy_api_key=get_str("ALCHEMY_API_KEY", ""),
             etherscan_api_key=get_str("ETHERSCAN_API_KEY", ""),
+            ledger_state_path=Path(
+                get_str("ONCHAIN_LEDGER_STATE_PATH", "data/onchain_ledger.json")
+            ),
         ),
         cross_exchange=CrossExchangeConfig(
             enabled=get_bool("CROSS_EXCHANGE_ENABLED", True),

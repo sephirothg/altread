@@ -95,7 +95,7 @@ class Regime4hMetrics:
 
 @dataclass(slots=True)
 class Stealth12hMetrics:
-    """12h price compression, 4h/12h OI expansion, and retail L/S shift metrics."""
+    """12h price compression, 4h/12h OI expansion, retail L/S shift, and 24h taker sell metrics."""
 
     px_change_12h_pct: float
     range_12h_pct: float
@@ -104,6 +104,60 @@ class Stealth12hMetrics:
     oi_change_4h_pct: float | None = None
     ls_change_4h_pct: float | None = None
     ls_change_12h_pct: float | None = None
+    taker_sell_24h_usd: float | None = None
+    taker_sell_24h_tokens: float | None = None
+    taker_net_24h_usd: float | None = None
+    taker_sell_share_24h_pct: float | None = None
+
+
+def compute_24h_taker_sell_from_klines(
+    klines: Sequence[Sequence[Any]],
+) -> tuple[float | None, float | None, float | None, float | None]:
+    """Aggregate 24h futures taker sell USD/tokens, net buy-sell USD, and sell share % from 1h klines.
+
+    Expects Binance kline rows where:
+      k[5] = total base volume, k[7] = total quote volume (USD),
+      k[9] = taker buy base volume, k[10] = taker buy quote volume (USD).
+    Uses the latest 24 completed 1h candles (``klines[-25:-1]`` when >=25 bars are present).
+    """
+    if not isinstance(klines, Sequence) or len(klines) < 25:
+        return None, None, None, None
+    window_24h = klines[-25:-1]
+    total_base = 0.0
+    total_quote = 0.0
+    buy_base = 0.0
+    buy_quote = 0.0
+    valid_bars = 0
+    for bar in window_24h:
+        if not isinstance(bar, Sequence) or len(bar) < 11:
+            continue
+        try:
+            tb = float(bar[5])
+            tq = float(bar[7])
+            bb = float(bar[9])
+            bq = float(bar[10])
+        except (TypeError, ValueError):
+            continue
+        if tq < 0 or tb < 0:
+            continue
+        total_base += tb
+        total_quote += tq
+        buy_base += min(tb, max(0.0, bb))
+        buy_quote += min(tq, max(0.0, bq))
+        valid_bars += 1
+
+    if valid_bars < 20 or total_quote <= 0:
+        return None, None, None, None
+    sell_quote = max(0.0, total_quote - buy_quote)
+    sell_base = max(0.0, total_base - buy_base)
+    net_quote = buy_quote - sell_quote
+    sell_share_pct = (sell_quote / total_quote) * 100.0
+    return (
+        round(sell_quote, 2),
+        round(sell_base, 4),
+        round(net_quote, 2),
+        round(sell_share_pct, 2),
+    )
 
 
 class MicrostructureDataClient(ABC):
@@ -331,7 +385,7 @@ class LiveMicrostructureClient(MicrostructureDataClient):
         try:
             klines = self._get_json(
                 "/fapi/v1/klines",
-                {"symbol": binance_symbol, "interval": "1h", "limit": 14},
+                {"symbol": binance_symbol, "interval": "1h", "limit": 25},
             )
             oi_hist = self._get_json(
                 "/futures/data/openInterestHist",
@@ -340,6 +394,13 @@ class LiveMicrostructureClient(MicrostructureDataClient):
             if not isinstance(klines, list) or len(klines) < 13 or not isinstance(oi_hist, list) or len(oi_hist) < 12:
                 self._stealth_cache[binance_symbol] = (now, None)
                 return None
+            # Aggregate 24h futures taker sell metrics from the latest 24 completed 1h bars (0 extra API calls)
+            (
+                taker_sell_24h_usd,
+                taker_sell_24h_tokens,
+                taker_net_24h_usd,
+                taker_sell_share_24h_pct,
+            ) = compute_24h_taker_sell_from_klines(klines)
             # Use closed hourly bars [-13:-1]
             window = klines[-13:-1]
             c_start = float(window[0][1])
@@ -392,6 +453,10 @@ class LiveMicrostructureClient(MicrostructureDataClient):
                 oi_change_4h_pct=oi_chg_4h,
                 ls_change_4h_pct=ls_chg_4h,
                 ls_change_12h_pct=ls_chg_12h,
+                taker_sell_24h_usd=taker_sell_24h_usd,
+                taker_sell_24h_tokens=taker_sell_24h_tokens,
+                taker_net_24h_usd=taker_net_24h_usd,
+                taker_sell_share_24h_pct=taker_sell_share_24h_pct,
             )
         except Exception as exc:
             logger.debug("12h stealth metrics unavailable for %s: %s", binance_symbol, exc)
@@ -520,6 +585,10 @@ class MicrostructureSignalProvider(SignalProvider):
                     "oi_change_4h_pct": stealth.oi_change_4h_pct,
                     "ls_change_4h_pct": stealth.ls_change_4h_pct,
                     "ls_change_12h_pct": stealth.ls_change_12h_pct,
+                    "taker_sell_24h_usd": stealth.taker_sell_24h_usd,
+                    "taker_sell_24h_tokens": stealth.taker_sell_24h_tokens,
+                    "taker_net_24h_usd": stealth.taker_net_24h_usd,
+                    "taker_sell_share_24h_pct": stealth.taker_sell_share_24h_pct,
                 }
             )
         return out

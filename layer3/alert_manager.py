@@ -228,6 +228,19 @@ class Layer3AlertManager:
         return f"{qty / 10_000.0:,.2f}万枚"
 
     @staticmethod
+    def _fmt_coins_compact(qty: float | None) -> str:
+        if qty is None:
+            return "NA"
+        abs_q = abs(qty)
+        if abs_q >= 100_000_000.0:
+            return f"{qty / 100_000_000.0:,.2f}亿枚"
+        if abs_q >= 10_000_000.0:
+            return f"{qty / 10_000.0:,.0f}万枚"
+        if abs_q >= 10_000.0:
+            return f"{qty / 10_000.0:,.2f}万枚"
+        return f"{qty:,.0f}枚"
+
+    @staticmethod
     def _fmt_usd(usd: float | None) -> str:
         if usd is None:
             return "不可用"
@@ -236,6 +249,142 @@ class Layer3AlertManager:
         if abs_u >= 10_000.0:
             return f"{sign}{abs_u / 10_000.0:,.2f}万U"
         return f"{sign}{abs_u:,.0f}U"
+
+    @staticmethod
+    def _fmt_usd_compact(usd: float | None, *, signed: bool = False) -> str:
+        if usd is None:
+            return "NA"
+        abs_u = abs(usd)
+        sign = "-" if usd < 0 else ("+" if signed and usd > 0 else "")
+        if abs_u >= 100_000_000.0:
+            return f"{sign}{abs_u / 100_000_000.0:,.2f}亿U"
+        if abs_u >= 1_000_000.0:
+            return f"{sign}{abs_u / 10_000.0:,.0f}万U"
+        if abs_u >= 10_000.0:
+            return f"{sign}{abs_u / 10_000.0:,.2f}万U"
+        return f"{sign}{abs_u:,.0f}U"
+
+    def format_24h_outflow_line(
+        self,
+        snap: MarketSnapshot,
+        *,
+        has_onchain_config: bool | None = None,
+    ) -> str:
+        """Build unified dual-track 24h distribution line (on-chain realized + futures taker sell).
+
+        Strictly separates:
+        - On-chain 24h realized outflow (CEX + DEX LP + 2-hop) vs un-realized wallet rotation
+          (redistributed), never mixing internal shuffles or wallet rotation into realized outflow.
+        - Missing data (`NA` / `预热中`) vs verified zero outflow (`0U(平静)`).
+        """
+        onchain_sig = snap.extra_signals.get("onchain_flow")
+        if isinstance(onchain_sig, dict) and onchain_sig:
+            w24 = onchain_sig.get("window_24h") if isinstance(onchain_sig.get("window_24h"), dict) else None
+            if w24 is not None and "realized_usd" in w24:
+                r24_usd = float(w24.get("realized_usd") or 0.0)
+                r24_tok = float(w24.get("realized_tokens") or 0.0)
+                r24_pct = float(w24.get("realized_pct") or 0.0)
+                d24_usd = float(w24.get("redistributed_usd") or 0.0)
+                hop2_usd = float(w24.get("hop2_realized_usd") or 0.0)
+                has_24h = True
+            elif "realized_24h_live_usd" in onchain_sig:
+                r24_usd = float(onchain_sig.get("realized_24h_live_usd") or 0.0)
+                r24_tok = 0.0
+                r24_pct = float(onchain_sig.get("realized_24h_live_pct") or 0.0)
+                d24_usd = float(onchain_sig.get("redistributed_24h_live_usd") or 0.0)
+                hop2_usd = float(onchain_sig.get("hop2_realized_24h_live_usd") or 0.0)
+                has_24h = True
+            else:
+                r24_usd = r24_tok = r24_pct = d24_usd = hop2_usd = 0.0
+                has_24h = False
+
+            if has_24h:
+                if r24_usd > 0:
+                    tok_part = f" / {self._fmt_coins_compact(r24_tok)}" if r24_tok > 0 else ""
+                    pct_part = f"({r24_pct:.2f}%供应)" if r24_pct > 0 else ""
+                    hop2_part = (
+                        f"[含2跳{self._fmt_usd_compact(hop2_usd)}]"
+                        if hop2_usd >= 1_000.0
+                        else ""
+                    )
+                    oc_main = f"链上已变现 {self._fmt_usd_compact(r24_usd)}{tok_part}{pct_part}{hop2_part}"
+                else:
+                    oc_main = "链上已变现 0U(平静)"
+                red_part = (
+                    f"换地址(未变现) {self._fmt_usd_compact(d24_usd)}"
+                    if d24_usd > 0
+                    else "换地址 0U"
+                )
+                oc_seg = f"{oc_main}｜{red_part}"
+            else:
+                oc_seg = "链上 预热中" if has_onchain_config else "链上 NA(无24h账本)"
+        elif has_onchain_config is True:
+            oc_seg = "链上 预热中"
+        else:
+            oc_seg = "链上 NA(未配链上)"
+
+        ms_sig = snap.extra_signals.get("microstructure")
+        if isinstance(ms_sig, dict) and ms_sig.get("taker_sell_24h_usd") is not None:
+            sell_usd = float(ms_sig["taker_sell_24h_usd"])
+            net_raw = ms_sig.get("taker_net_24h_usd")
+            net_part = (
+                f"(净{self._fmt_usd_compact(float(net_raw), signed=True)})"
+                if net_raw is not None
+                else ""
+            )
+            fut_seg = f"合约主卖 {self._fmt_usd_compact(sell_usd)}{net_part}"
+        else:
+            fut_seg = "合约主卖 NA"
+
+        return f"📦 24h总出货：{oc_seg}｜{fut_seg}"
+
+    @staticmethod
+    def _fit_telegram_caption(
+        core_lines: list[str],
+        optional_blocks: list[str],
+        *,
+        limit: int = 1024,
+    ) -> str:
+        """Assemble a Telegram sendPhoto caption guaranteed <= ``limit`` without cutting core lines."""
+        base = "\n".join(line for line in core_lines if line)
+        if len(base) >= limit:
+            return base[: max(0, limit - 1)] + "…"
+
+        parts = [base]
+        used = len(base)
+        for raw_block in optional_blocks:
+            block = raw_block.strip("\n")
+            if not block:
+                continue
+            addition = "\n" + block
+            if used + len(addition) <= limit:
+                parts.append(block)
+                used += len(addition)
+                continue
+
+            # Fit as many complete lines as possible, trimming the last line if room permits
+            remaining = limit - used - 1  # reserve leading newline
+            if remaining <= 12:
+                break
+            kept_lines: list[str] = []
+            acc = 0
+            for ln in block.splitlines():
+                sep = 1 if kept_lines else 0
+                if acc + sep + len(ln) <= remaining:
+                    kept_lines.append(ln)
+                    acc += sep + len(ln)
+                else:
+                    avail = remaining - acc - sep
+                    if avail >= 10:
+                        kept_lines.append(ln[: avail - 1].rstrip() + "…")
+                    break
+            if kept_lines:
+                fitted = "\n".join(kept_lines)
+                parts.append(fitted)
+                used += 1 + len(fitted)
+            break
+
+        return "\n".join(parts)
 
     @staticmethod
     def _fmt_side_line(
@@ -282,6 +431,7 @@ class Layer3AlertManager:
         title: str | None = None,
         summary_line: str | None = None,
         trigger_line: str | None = None,
+        has_onchain_config: bool | None = None,
     ) -> str:
         """Build the structured Chinese report shared by live alerts and on-demand queries."""
         delta = delta or {}
@@ -436,7 +586,8 @@ class Layer3AlertManager:
             f"爆仓为WS部分覆盖｜{session_tag}"
         )
 
-        # Optional on-chain flow summary line (strictly separating realized vs redistributed vs internal)
+        # Optional on-chain flow summary line (strictly separating realized vs redistributed vs internal;
+        # always preserve 24h summary even when 1h buckets are active)
         onchain_sig = snap.extra_signals.get("onchain_flow")
         onchain_line: str | None = None
         if isinstance(onchain_sig, dict) and onchain_sig:
@@ -447,27 +598,32 @@ class Layer3AlertManager:
             e1 = float(onchain_sig.get("external_inflow_1h_usd", onchain_sig.get("cex_outflow_usd") or 0))
             sh1 = float(onchain_sig.get("internal_shuffle_1h_usd") or 0)
             if r1 > 0:
-                oc_parts.append(f"已变现(进所/卖池) 约{self._fmt_usd(r1)}")
+                oc_parts.append(f"近1h已变现(进所/卖池) 约{self._fmt_usd(r1)}")
             if d1 > 0:
-                oc_parts.append(f"换地址(未变现) 约{self._fmt_usd(d1)}")
+                oc_parts.append(f"近1h换地址(未变现) 约{self._fmt_usd(d1)}")
             if e1 > 0:
-                oc_parts.append(f"外部吸筹/提所 约{self._fmt_usd(e1)}")
+                oc_parts.append(f"近1h外部吸筹/提所 约{self._fmt_usd(e1)}")
             if sh1 > 0:
-                oc_parts.append(f"内部搬家 {self._fmt_usd(sh1)}(已过滤)")
+                oc_parts.append(f"近1h内部搬家 {self._fmt_usd(sh1)}(已过滤)")
             if int(onchain_sig.get("max_split_recipients") or 0) >= 3:
                 oc_parts.append(f"打散至{onchain_sig.get('max_split_recipients')}地址")
-            if not oc_parts and w24 and (
-                float(w24.get("realized_usd") or 0) > 0
-                or float(w24.get("redistributed_usd") or 0) > 0
-                or float(w24.get("external_inflow_usd") or 0) > 0
-            ):
+            if w24 and "realized_usd" in w24:
+                r24 = float(w24.get("realized_usd") or 0.0)
+                r24_tok = float(w24.get("realized_tokens") or 0.0)
+                r24_pct = float(w24.get("realized_pct") or 0.0)
+                d24 = float(w24.get("redistributed_usd") or 0.0)
+                e24 = float(w24.get("external_inflow_usd") or 0.0)
+                if r24 > 0:
+                    r24_detail = f"{self._fmt_usd(r24)}({self._fmt_coins_compact(r24_tok)},{r24_pct:.2f}%)" if r24_tok > 0 else self._fmt_usd(r24)
+                else:
+                    r24_detail = "0U(平静)"
                 oc_parts.append(
-                    f"24h 已变现 {self._fmt_usd(w24.get('realized_usd'))}｜"
-                    f"换地址 {self._fmt_usd(w24.get('redistributed_usd'))}｜"
-                    f"外部收 {self._fmt_usd(w24.get('external_inflow_usd'))}"
+                    f"24h已变现 {r24_detail}｜24h换地址 {self._fmt_usd(d24)}｜24h外部收 {self._fmt_usd(e24)}"
                 )
             if oc_parts:
                 onchain_line = f"▸ 链上资金({str(onchain_sig.get('chain','')).upper()})：" + "｜".join(oc_parts)
+
+        outflow_24h_line = self.format_24h_outflow_line(snap, has_onchain_config=has_onchain_config)
 
         # Optional microstructure line (4H regime, OI/24hVol concentration, 12h OI compression)
         ms_sig = snap.extra_signals.get("microstructure")
@@ -530,6 +686,7 @@ class Layer3AlertManager:
             lines.append(summary_line)
         if trigger_line:
             lines.append(trigger_line)
+        lines.append(outflow_24h_line)
         lines.extend(
             [
                 long_line,
@@ -592,6 +749,8 @@ class Layer3AlertManager:
         else:
             header = f"【{event.symbol} 异动·{direction}】"
 
+        custom_meta = event.extra_context.get("custom_metadata")
+        has_oc_cfg = bool(custom_meta.get("onchain")) if isinstance(custom_meta, dict) else None
         return self.format_snapshot_report(
             event.symbol,
             event.snapshot,
@@ -601,6 +760,7 @@ class Layer3AlertManager:
             title=header,
             summary_line=f"一句话：{reason}",
             trigger_line=f"触发：{change_str}",
+            has_onchain_config=has_oc_cfg,
         )
 
     def build_plain_watch_points(
@@ -818,19 +978,22 @@ class Layer3AlertManager:
         launch = event.extra_context.get("launch_assessment") or event.snapshot.extra_signals.get("launch_assessment") or {}
         launch_block = self.format_launch_entry_block(launch)
         trigger_basis = self.format_trigger_basis_list(event.anomalies, event.snapshot)
-        trigger_line = (
-            f"⚡ 触发数值：{'；'.join(trigger_basis[:3])}\n"
-            if trigger_basis
-            else ""
-        )
-        caption = (
-            f"{header}\n"
-            f"{trigger_line}"
-            f"🧠 结论：{judgment.reason.strip()}"
-            f"{stage_block}"
-            f"{launch_block}\n"
-            f"👀 重点关注：\n{wp_block}"
-        )
+        trigger_line = f"⚡ 触发数值：{'；'.join(trigger_basis[:3])}" if trigger_basis else ""
+        custom_meta = event.extra_context.get("custom_metadata")
+        has_oc_cfg = bool(custom_meta.get("onchain")) if isinstance(custom_meta, dict) else None
+        outflow_line = self.format_24h_outflow_line(event.snapshot, has_onchain_config=has_oc_cfg)
+        core_lines = [
+            header,
+            trigger_line,
+            outflow_line,
+            f"🧠 结论：{judgment.reason.strip()}",
+        ]
+        optional_blocks = [
+            stage_block,
+            launch_block,
+            f"👀 重点关注：\n{wp_block}" if wp_block else "",
+        ]
+        caption = self._fit_telegram_caption(core_lines, optional_blocks, limit=1024)
         return caption, tags
 
     @staticmethod

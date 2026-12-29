@@ -256,6 +256,105 @@ class TestLayer3(unittest.TestCase):
         ):
             self.assertIn(expected, msg)
 
+    def test_24h_outflow_line_caption_budget_snapshot_and_card(self) -> None:
+        from layer3.card_renderer import build_alert_card_html
+
+        mgr = Layer3AlertManager(Layer3Config(quiet_hours_enabled=False, decision_log_path=None), dry_run=True)
+
+        # 1) Full dual-track: on-chain realized + 2-hop + redistribution + futures taker sell/net
+        ev = _event("IDOL")
+        ev.priority = "P0"
+        ev.extra_context["custom_metadata"] = {"onchain": {"chain": "bsc", "contract": "0xabc", "total_supply": 4_800_000_000}}
+        ev.snapshot.extra_signals["onchain_flow"] = {
+            "chain": "bsc",
+            "status_1h": "出货(已变现)",
+            "note_1h": "近1h进所/卖池 $80.0K",
+            "realized_1h_usd": 80_000.0,
+            "redistributed_1h_usd": 0.0,
+            "window_24h": {
+                "realized_usd": 245_000.0,
+                "realized_tokens": 18_500_000.0,
+                "realized_pct": 0.39,
+                "cex_inflow_usd": 170_000.0,
+                "dex_sell_usd": 75_000.0,
+                "hop2_realized_usd": 50_000.0,
+                "redistributed_usd": 62_000.0,
+                "external_inflow_usd": 10_000.0,
+                "internal_shuffle_usd": 90_000.0,
+                "dist_avg_price": 0.013,
+                "dist_price_note": "按市价在出，未打折砸",
+            },
+        }
+        ev.snapshot.extra_signals["microstructure"] = {
+            "taker_sell_24h_usd": 18_200_000.0,
+            "taker_sell_24h_tokens": 1_400_000_000.0,
+            "taker_net_24h_usd": -2_150_000.0,
+            "taker_sell_share_24h_pct": 56.2,
+        }
+        # Inject oversized cycle_stage + launch_assessment to verify <= 1024 char caption budget
+        ev.snapshot.extra_signals["cycle_stage"] = {
+            "stage_label_zh": "高危派发 / 疑似砸盘撤退期",
+            "capital_action_zh": "大资金动向说明" * 60,
+            "next_playbook_zh": "后续推演剧本" * 60,
+        }
+
+        j = Layer2Judgment(
+            event_id=ev.event_id,
+            symbol="IDOL",
+            passed=True,
+            reason="核心结论：链上24h持续变现出货且合约净卖压大，注意减仓风控。",
+            sentiment="bearish",
+            confidence=0.95,
+        )
+        caption, _ = mgr.format_plain_caption(ev, j)
+        self.assertLessEqual(len(caption), 1024)
+        self.assertIn("📦 24h总出货：", caption)
+        self.assertIn("链上已变现 24.50万U / 1,850万枚(0.39%供应)[含2跳5.00万U]", caption)
+        self.assertIn("换地址(未变现) 6.20万U", caption)
+        self.assertIn("合约主卖 1,820万U(净-215万U)", caption)
+        self.assertIn("🧠 结论：核心结论：链上24h持续变现出货且合约净卖压大，注意减仓风控。", caption)
+        # Verify 24h outflow line appears right after trigger line and before conclusion
+        self.assertLess(caption.index("⚡ 触发数值："), caption.index("📦 24h总出货："))
+        self.assertLess(caption.index("📦 24h总出货："), caption.index("🧠 结论："))
+
+        # format_snapshot_report must show BOTH 1h AND 24h even when 1h is active
+        full_msg = mgr.format_alert_message(ev, j)
+        self.assertIn("📦 24h总出货：", full_msg)
+        self.assertIn("近1h已变现(进所/卖池)", full_msg)
+        self.assertIn("24h已变现 24.50万U", full_msg)
+
+        # HTML card renders explicit 24h banner with CEX/DEX/2-hop breakdown and futures taker sell/net
+        html_doc, _ = build_alert_card_html("IDOL", ev.snapshot, anomalies=ev.anomalies, tier="P0")
+        self.assertIn("24h 链上总出货与资金分列", html_doc)
+        self.assertIn("24h 已变现(进所/卖池)", html_doc)
+        self.assertIn("0.39%供应", html_doc)
+        self.assertIn("CEX充所", html_doc)
+        self.assertIn("DEX卖池", html_doc)
+        self.assertIn("2-hop子钱包", html_doc)
+        self.assertIn("合约 24h 主卖 / 净流", html_doc)
+        self.assertIn("56.2%", html_doc)
+
+        # 2) Calm configured coin (r24=0) distinguishes 0U(平静) from NA and still shows card banner
+        snap_calm = _event("LAB").snapshot
+        snap_calm.extra_signals["onchain_flow"] = {
+            "chain": "bsc",
+            "status_1h": "平静",
+            "note_1h": "近1h无大额转账",
+            "window_24h": {"realized_usd": 0.0, "realized_tokens": 0.0, "realized_pct": 0.0, "redistributed_usd": 0.0, "external_inflow_usd": 0.0, "internal_shuffle_usd": 0.0},
+        }
+        calm_line = mgr.format_24h_outflow_line(snap_calm, has_onchain_config=True)
+        self.assertIn("链上已变现 0U(平静)", calm_line)
+        self.assertIn("合约主卖 NA", calm_line)
+        html_calm, _ = build_alert_card_html("LAB", snap_calm)
+        self.assertIn("24h 链上总出货与资金分列", html_calm)
+        self.assertIn("平静（无大户进所/卖池）", html_calm)
+        self.assertIn("合约 24h 主卖 / 净流", html_calm)
+
+        # 3) Missing / warmup vs unconfigured NA distinction
+        snap_empty = _event("BTC").snapshot
+        self.assertIn("链上 预热中", mgr.format_24h_outflow_line(snap_empty, has_onchain_config=True))
+        self.assertIn("链上 NA(未配链上)", mgr.format_24h_outflow_line(snap_empty, has_onchain_config=False))
+
 
 if __name__ == "__main__":
     unittest.main()

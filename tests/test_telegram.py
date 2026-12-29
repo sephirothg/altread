@@ -186,6 +186,112 @@ class TestTelegramIntegration(unittest.TestCase):
             assert myid is not None
             self.assertIn("999999", myid)
 
+    def test_24h_outflow_in_list_onchain_and_symbol_commands(self) -> None:
+        from layer1.extensions import Layer1HookRegistry, SignalProvider
+
+        class _StubOnChainProvider(SignalProvider):
+            def __init__(self, payloads: dict) -> None:
+                self._payloads = payloads
+
+            @property
+            def name(self) -> str:
+                return "onchain_flow"
+
+            def get_cached_summary(self, symbol: str):
+                return self._payloads.get(symbol)
+
+            def collect(self, coin, snapshot, history):
+                return self._payloads.get(coin.symbol, {})
+
+        oc_payloads = {
+            "IDOL": {
+                "chain": "bsc",
+                "status_1h": "出货(已变现)",
+                "note_1h": "近1h进所 $60.0K",
+                "window_24h": {
+                    "realized_usd": 125_000.0,
+                    "realized_tokens": 5_000_000.0,
+                    "realized_pct": 0.25,
+                    "hop2_realized_usd": 30_000.0,
+                    "redistributed_usd": 20_000.0,
+                    "external_inflow_usd": 0.0,
+                    "internal_shuffle_usd": 0.0,
+                },
+            },
+            "LAB": {
+                "chain": "bsc",
+                "status_1h": "平静",
+                "note_1h": "近1h无大额转账",
+                "window_24h": {
+                    "realized_usd": 10_000.0,
+                    "realized_tokens": 50_000.0,
+                    "realized_pct": 0.01,
+                    "hop2_realized_usd": 0.0,
+                    "redistributed_usd": 0.0,
+                    "external_inflow_usd": 0.0,
+                    "internal_shuffle_usd": 0.0,
+                },
+            },
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            store = TelegramSubscriberStore(Path(tmp) / "chats.json")
+            cfg = Layer3Config(
+                telegram_enabled=True,
+                telegram_bot_token="123456:TEST_TOKEN",
+                telegram_subscribers_path=Path(tmp) / "chats.json",
+                decision_log_path=None,
+                cooldown_state_path=Path(tmp) / "cd.json",
+                quiet_hours_enabled=False,
+            )
+            channel = TelegramAlertChannel(cfg, subscriber_store=store)
+            coins = [
+                CoinConfig(
+                    symbol="IDOL",
+                    binance_symbol="IDOLUSDT",
+                    custom_metadata={"onchain": {"chain": "bsc", "contract": "0x1", "total_supply": 2_000_000_000}},
+                ),
+                CoinConfig(
+                    symbol="LAB",
+                    binance_symbol="LABUSDT",
+                    custom_metadata={"onchain": {"chain": "bsc", "contract": "0x2", "total_supply": 1_000_000_000}},
+                ),
+            ]
+            hooks = Layer1HookRegistry()
+            hooks.register_signal_provider(_StubOnChainProvider(oc_payloads))
+            poller = Layer1Poller(
+                config=Layer1Config(),
+                market_client=MockMarketDataClient(),
+                watchlist_loader=lambda: coins,
+                hooks=hooks,
+                dry_run=True,
+            )
+            poller.poll_once()
+            mgr = Layer3AlertManager(cfg, channel=channel, dry_run=True)
+            bot = TelegramOnDemandBot(cfg, channel, poller, mgr)
+
+            # /list flags IDOL (>=5万U) with compact red badge, but NOT LAB (1万U)
+            list_out = bot.handle_message("555001", "/list")
+            assert list_out is not None
+            self.assertIn("🔴24h出货12.5万U", list_out)
+            self.assertNotIn("🔴24h出货1.0万U", list_out)
+
+            # /onchain includes token count, % supply, and 2-hop tag
+            oc_out = bot.handle_message("555001", "/onchain")
+            assert oc_out is not None
+            self.assertIn("500.00万枚", oc_out)
+            self.assertIn("0.25%供应", oc_out)
+            self.assertIn("含2跳$30.0K", oc_out)
+
+            # /s idol includes 24h outflow line; /s btc marks unconfigured chain as NA(未配链上)
+            idol_out = bot.handle_message("555001", "/s idol")
+            assert idol_out is not None
+            self.assertIn("📦 24h总出货：", idol_out)
+            self.assertIn("链上已变现 12.50万U", idol_out)
+
+            btc_out = bot.handle_message("555001", "/s btc")
+            assert btc_out is not None
+            self.assertIn("📦 24h总出货：链上 NA(未配链上)", btc_out)
+
 
 if __name__ == "__main__":
     unittest.main()

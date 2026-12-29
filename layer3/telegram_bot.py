@@ -163,6 +163,12 @@ class TelegramOnDemandBot:
         if not coins:
             return "当前观察名单为空。"
 
+        oc_provider = None
+        for p in self.poller.hooks.signal_providers:
+            if p.name == "onchain_flow":
+                oc_provider = p
+                break
+
         lines = ["📋 观察名单实时概览（发 /币名 查详情）："]
         for coin in coins:
             hist = self.poller.detector.get_history(coin.symbol)
@@ -215,8 +221,19 @@ class TelegramOnDemandBot:
                 ratio = oi_usd / snap.quote_volume_24h
                 fire = "🔥" if ratio >= 2.0 else ""
                 oi_vol_s = f"｜控盘{ratio:.1f}x{fire}"
+            oc_sig = (
+                oc_provider.get_cached_summary(coin.symbol)
+                if oc_provider is not None and hasattr(oc_provider, "get_cached_summary")
+                else None
+            ) or snap.extra_signals.get("onchain_flow")
+            outflow_tag = ""
+            if isinstance(oc_sig, dict):
+                w24 = oc_sig.get("window_24h") if isinstance(oc_sig.get("window_24h"), dict) else {}
+                r24 = float(w24.get("realized_usd") or oc_sig.get("realized_24h_live_usd") or 0.0)
+                if r24 >= 50_000.0:
+                    outflow_tag = f"｜🔴24h出货{r24 / 10_000.0:.1f}万U"
             lines.append(
-                f"• {cmd_hint}  {snap.price:.6g} ({chg})｜{sm_ls}{oi_vol_s}｜{tier_badge}({risk.score}分){launch_tag}"
+                f"• {cmd_hint}  {snap.price:.6g} ({chg})｜{sm_ls}{oi_vol_s}｜{tier_badge}({risk.score}分){launch_tag}{outflow_tag}"
             )
         return "\n".join(lines)
 
@@ -266,6 +283,9 @@ class TelegramOnDemandBot:
 
             w24 = sig.get("window_24h") if isinstance(sig.get("window_24h"), dict) else {}
             r24 = float(w24.get("realized_usd") or 0)
+            r24_tok = float(w24.get("realized_tokens") or 0)
+            r24_pct = float(w24.get("realized_pct") or 0)
+            hop2_24 = float(w24.get("hop2_realized_usd") or 0)
             d24 = float(w24.get("redistributed_usd") or 0)
             e24 = float(w24.get("external_inflow_usd") or 0)
             s24 = float(w24.get("internal_shuffle_usd") or 0)
@@ -274,9 +294,16 @@ class TelegramOnDemandBot:
                 p_avg = w24.get("dist_avg_price")
                 p_note = w24.get("dist_price_note") or ""
                 p_tail = f"｜派发均价 ${float(p_avg):.6g}({p_note})" if (p_avg and p_note) else ""
+                if r24 > 0 and r24_tok > 0:
+                    tok_s = self.alert_manager._fmt_coins_compact(r24_tok)
+                    pct_s = f",{r24_pct:.2f}%供应" if r24_pct > 0 else ""
+                    hop2_s = f",含2跳{_u(hop2_24)}" if hop2_24 >= 5_000.0 else ""
+                    r24_str = f"{_u(r24)}({tok_s}{pct_s}{hop2_s})"
+                else:
+                    r24_str = _u(r24)
                 sec_24h.append(
                     f"• {coin.symbol} ({str(sig.get('chain','')).upper()}): "
-                    f"已变现 {_u(r24)}｜换地址(未变现) {_u(d24)}｜外部收 {_u(e24)}｜内部搬家 {_u(s24)}{p_tail}"
+                    f"已变现 {r24_str}｜换地址(未变现) {_u(d24)}｜外部收 {_u(e24)}｜内部搬家 {_u(s24)}{p_tail}"
                 )
 
         if active_24h == 0:
@@ -390,7 +417,16 @@ class TelegramOnDemandBot:
                 f"🔮 接下来大概率：{cs_dict.get('next_playbook_zh', '')}\n"
             )
         launch_block = self.alert_manager.format_launch_entry_block(launch_dict, show_base_watch=True)
-        caption = f"{title}\n🧠 概览：{verdict}{stage_block}{launch_block}\n👀 重点关注：\n{wp_block}"
+        has_onchain_cfg = bool(coin.custom_metadata.get("onchain"))
+        outflow_line = self.alert_manager.format_24h_outflow_line(
+            snapshot,
+            has_onchain_config=has_onchain_cfg,
+        )
+        caption = self.alert_manager._fit_telegram_caption(
+            [title, outflow_line, f"🧠 概览：{verdict}"],
+            [stage_block, launch_block, f"👀 重点关注：\n{wp_block}" if wp_block else ""],
+            limit=1024,
+        )
 
         text_fallback = self.alert_manager.format_snapshot_report(
             coin.symbol,
@@ -404,6 +440,7 @@ class TelegramOnDemandBot:
                 if risk.score > 0 or mult_note
                 else "状态：常规区间（无高危风险共振）"
             ),
+            has_onchain_config=has_onchain_cfg,
         )
 
         # Render 2x Retina PNG card when not in dry_run mock mode

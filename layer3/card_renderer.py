@@ -352,6 +352,21 @@ def build_alert_card_html(
     oi_usd = snap.open_interest_value or (snap.open_interest * ref_price if ref_price > 0 else None)
     oi_vol_ratio = (round(oi_usd / snap.quote_volume_24h, 2) if (oi_usd and snap.quote_volume_24h > 0) else None)
     ms = snap.extra_signals.get("microstructure") or {}
+    ts24_raw = ms.get("taker_sell_24h_usd") if isinstance(ms, dict) else None
+    tn24_raw = ms.get("taker_net_24h_usd") if isinstance(ms, dict) else None
+    ts24_share = ms.get("taker_sell_share_24h_pct") if isinstance(ms, dict) else None
+    if ts24_raw is not None:
+        share_s = f" ({float(ts24_share):.1f}%)" if ts24_share is not None else ""
+        ts24_str = f"{_fmt_usd(float(ts24_raw))}{share_s}"
+    else:
+        ts24_str = "NA"
+    if tn24_raw is not None:
+        tn24_val = float(tn24_raw)
+        tn24_str = _fmt_usd(tn24_val, signed=True)
+        tn24_cls = "pos" if tn24_val >= 0 else "neg"
+    else:
+        tn24_str = "NA"
+        tn24_cls = "muted"
     if ms.get("oi_to_24h_vol_ratio") is not None:
         oi_vol_ratio = float(ms["oi_to_24h_vol_ratio"])
     if oi_vol_ratio is not None:
@@ -435,33 +450,60 @@ def build_alert_card_html(
     onchain_banner_html = ""
     if isinstance(onchain_sig, dict) and onchain_sig:
         w24 = onchain_sig.get("window_24h") if isinstance(onchain_sig.get("window_24h"), dict) else {}
-        r24 = float(w24.get("realized_usd") or onchain_sig.get("realized_1h_usd", onchain_sig.get("cex_inflow_usd") or 0))
-        d24 = float(w24.get("redistributed_usd") or onchain_sig.get("redistributed_1h_usd") or 0)
-        e24 = float(w24.get("external_inflow_usd") or onchain_sig.get("external_inflow_1h_usd", onchain_sig.get("cex_outflow_usd") or 0))
-        s24 = float(w24.get("internal_shuffle_usd") or onchain_sig.get("internal_shuffle_1h_usd") or 0)
+        has_w24 = "realized_usd" in w24
+        if has_w24:
+            r24 = float(w24.get("realized_usd") or 0.0)
+            r24_tok = float(w24.get("realized_tokens") or 0.0)
+            r24_pct = float(w24.get("realized_pct") or 0.0)
+            cex24 = float(w24.get("cex_inflow_usd") or 0.0)
+            dex24 = float(w24.get("dex_sell_usd") or 0.0)
+            hop2_24 = float(w24.get("hop2_realized_usd") or 0.0)
+            d24 = float(w24.get("redistributed_usd") or 0.0)
+            e24 = float(w24.get("external_inflow_usd") or 0.0)
+            s24 = float(w24.get("internal_shuffle_usd") or 0.0)
+        else:
+            r24 = float(onchain_sig.get("realized_24h_live_usd") or onchain_sig.get("realized_1h_usd", onchain_sig.get("cex_inflow_usd") or 0.0))
+            r24_tok = float(onchain_sig.get("cex_inflow_tokens") or 0.0)
+            r24_pct = float(onchain_sig.get("realized_24h_live_pct") or onchain_sig.get("realized_1h_pct", onchain_sig.get("cex_inflow_pct") or 0.0))
+            cex24 = r24
+            dex24 = float(onchain_sig.get("dex_sell_1h_usd") or 0.0)
+            hop2_24 = float(onchain_sig.get("hop2_realized_24h_live_usd") or onchain_sig.get("hop2_realized_1h_usd") or 0.0)
+            d24 = float(onchain_sig.get("redistributed_24h_live_usd") or onchain_sig.get("redistributed_1h_usd") or 0.0)
+            e24 = float(onchain_sig.get("external_inflow_24h_live_usd") or onchain_sig.get("external_inflow_1h_usd", onchain_sig.get("cex_outflow_usd") or 0.0))
+            s24 = float(onchain_sig.get("internal_shuffle_1h_usd") or 0.0)
         split_n = int(onchain_sig.get("max_split_recipients") or 0)
-        if any(v > 0 for v in (r24, d24, e24, s24)) or split_n >= 3:
-            chain_u = html.escape(str(onchain_sig.get("chain", "")).upper())
-            st_1h = html.escape(str(onchain_sig.get("status_1h") or "监控中"))
-            note_1h = html.escape(str(onchain_sig.get("note_1h") or ""))
-            p_note = html.escape(str(w24.get("dist_price_note") or ""))
-            p_avg = w24.get("dist_avg_price")
-            p_line = f"派发均价 ${float(p_avg):.6g} → {p_note}" if (p_avg and p_note) else p_note
-            split_tag = f" ｜ 打散至 {split_n} 地址" if split_n >= 3 else ""
-            oc_cls = "banner-red" if r24 >= 50_000 else "banner-purple"
-            onchain_banner_html = f"""
-            <div class="alert-banner {oc_cls}">
-              <div class="banner-title">⛓️ 链上资金分列 ({chain_u} · 近1h:{st_1h}{split_tag})</div>
-              <div class="oc-grid">
-                <div><div class="oc-k">已变现(进所/卖池)</div><div class="oc-v {'neg' if r24 > 0 else 'muted'}">{_fmt_usd(r24)}</div></div>
-                <div><div class="oc-k">换地址(未变现)</div><div class="oc-v {'amber' if d24 > 0 else 'muted'}">{_fmt_usd(d24)}</div></div>
-                <div><div class="oc-k">外部来源(真吸筹)</div><div class="oc-v {'pos' if e24 > 0 else 'muted'}">{_fmt_usd(e24)}</div></div>
-                <div><div class="oc-k">内部搬家(已过滤)</div><div class="oc-v muted">{_fmt_usd(s24)}</div></div>
-              </div>
-              <div class="banner-body" style="margin-top:5px;color:#cbd5e1;">{note_1h}{(' ｜ ' + p_line) if p_line else ''}</div>
-            </div>
-            """
-            extra_height += 116
+        chain_u = html.escape(str(onchain_sig.get("chain", "")).upper() or "ONCHAIN")
+        st_1h = html.escape(str(onchain_sig.get("status_1h") or "平静"))
+        note_1h = html.escape(str(onchain_sig.get("note_1h") or "近24h观察大户无显著进所/卖池出货"))
+        p_note = html.escape(str(w24.get("dist_price_note") or ""))
+        p_avg = w24.get("dist_avg_price")
+        p_line = f"派发均价 ${float(p_avg):.6g} → {p_note}" if (p_avg and p_note) else p_note
+        split_tag = f" ｜ 打散至 {split_n} 地址" if split_n >= 3 else ""
+        oc_cls = "banner-red" if r24 >= 50_000 else "banner-purple"
+        if r24 > 0:
+            tok_sub = f"{_fmt_wan(r24_tok)} · {r24_pct:.2f}%供应" if r24_tok > 0 else (f"{r24_pct:.2f}%供应" if r24_pct > 0 else "")
+            r24_sub_html = f'<div class="oc-sub">{html.escape(tok_sub)}</div>' if tok_sub else ""
+            breakdown_line = (
+                f"24h变现拆解：CEX充所 {_fmt_usd(cex24)} ｜ DEX卖池 {_fmt_usd(dex24)} ｜ 2-hop子钱包 {_fmt_usd(hop2_24)}"
+            )
+        else:
+            r24_sub_html = '<div class="oc-sub">平静（无大户进所/卖池）</div>'
+            breakdown_line = ""
+        detail_bits = [bit for bit in (breakdown_line, note_1h, p_line) if bit]
+        detail_html = "<br/>".join(detail_bits)
+        onchain_banner_html = f"""
+        <div class="alert-banner {oc_cls}">
+          <div class="banner-title">⛓️ 24h 链上总出货与资金分列 ({chain_u} · 近1h:{st_1h}{split_tag})</div>
+          <div class="oc-grid">
+            <div><div class="oc-k">24h 已变现(进所/卖池)</div><div class="oc-v {'neg' if r24 > 0 else 'muted'}">{_fmt_usd(r24)}</div>{r24_sub_html}</div>
+            <div><div class="oc-k">24h 换地址(未变现)</div><div class="oc-v {'amber' if d24 > 0 else 'muted'}">{_fmt_usd(d24)}</div></div>
+            <div><div class="oc-k">24h 外部来源(真吸筹)</div><div class="oc-v {'pos' if e24 > 0 else 'muted'}">{_fmt_usd(e24)}</div></div>
+            <div><div class="oc-k">24h 内部搬家(已过滤)</div><div class="oc-v muted">{_fmt_usd(s24)}</div></div>
+          </div>
+          <div class="banner-body" style="margin-top:6px;color:#cbd5e1;">{detail_html}</div>
+        </div>
+        """
+        extra_height += 142
 
     trigger_reasons = _format_card_trigger_reasons(anomalies, snap)
     trigger_box_html = ""
@@ -602,7 +644,7 @@ def build_alert_card_html(
     bj_hour = fetch_bj.hour
     session_tag = "高活跃时段(16-24点)" if 16 <= bj_hour < 24 else "常规时段"
 
-    base_height = 830 + extra_height
+    base_height = 860 + extra_height
 
     doc = f"""<!DOCTYPE html>
 <html lang="zh-CN">
@@ -699,6 +741,7 @@ def build_alert_card_html(
   .oc-grid {{ display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin-top: 6px; }}
   .oc-k {{ font-size: 11px; color: #94a3b8; }}
   .oc-v {{ font-size: 14px; font-weight: 800; margin-top: 2px; }}
+  .oc-sub {{ font-size: 11px; color: #94a3b8; margin-top: 2px; }}
 
   .grid-2 {{ display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 12px; }}
   .card {{
@@ -855,6 +898,7 @@ def build_alert_card_html(
       </div>
       <div class="{_row_cls('sm_1h')}"><span class="k">{_row_mark('sm_1h')}聪明钱 1h 净流</span><span class="v {n1h_cls}">{_fmt_usd(snap.smart_money_net_1h_usd, signed=True)}</span></div>
       <div class="kv-row"><span class="k">聪明钱 24h 净流</span><span class="v {n24_cls}">{_fmt_usd(snap.smart_money_net_24h_usd, signed=True)}</span></div>
+      <div class="kv-row"><span class="k">合约 24h 主卖 / 净流</span><span class="v">{ts24_str} ｜ <span class="{tn24_cls}">{tn24_str}</span></span></div>
       <div class="{_row_cls('taker')}"><span class="k">{_row_mark('taker')}主动买卖比 (Taker)</span><span class="v {taker_cls}">{taker_str}</span></div>
       <div class="{_row_cls('ls_ratio')}"><span class="k">{_row_mark('ls_ratio')}大户持仓比 vs 散户比</span><span class="v">{top_pos_str} vs {retail_str}</span></div>
     </div>

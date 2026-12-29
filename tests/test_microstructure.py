@@ -10,6 +10,7 @@ from config.watchlist import CoinConfig
 from layer1.microstructure import (
     Bar15mMetrics,
     ConcentrationFundingRule,
+    LiveMicrostructureClient,
     MicrostructureDataClient,
     MicrostructureSignalProvider,
     Regime4hMetrics,
@@ -17,6 +18,7 @@ from layer1.microstructure import (
     ShortCostBreakoutRule,
     Stealth12hMetrics,
     StealthOICompressionRule,
+    compute_24h_taker_sell_from_klines,
 )
 from layer1.risk_scorer import RiskScorer
 from layer3.alert_manager import Layer3AlertManager
@@ -281,6 +283,52 @@ class TestMicrostructureSignals(unittest.TestCase):
         self.assertIn("【🚀 NOT 启动点火·打穿空头成本线】", caption)
         self.assertIn("👀 重点关注：", caption)
         self.assertTrue(any("打穿空头巨鲸均价" in t for t in tags))
+
+    def test_24h_taker_sell_aggregation_from_1h_klines_and_provider_injection(self) -> None:
+        # Build 25 hourly klines (24 closed + 1 in-progress): each closed bar has
+        # total_base=1000, total_quote=100_000, taker_buy_base=400, taker_buy_quote=40_000
+        # => taker_sell_quote=60_000/h * 24 = 1_440_000, buy_quote=960_000, net=-480_000, share=60.0%
+        klines = [
+            [i * 3600000, "100", "105", "95", "100", "1000", 0, "100000", 100, "400", "40000", "0"]
+            for i in range(25)
+        ]
+        sell_usd, sell_tok, net_usd, share_pct = compute_24h_taker_sell_from_klines(klines)
+        self.assertAlmostEqual(sell_usd or 0.0, 1_440_000.0)
+        self.assertAlmostEqual(sell_tok or 0.0, 14_400.0)
+        self.assertAlmostEqual(net_usd or 0.0, -480_000.0)
+        self.assertAlmostEqual(share_pct or 0.0, 60.0)
+
+        # Insufficient bars (< 25) returns all None cleanly
+        self.assertEqual(compute_24h_taker_sell_from_klines(klines[:14]), (None, None, None, None))
+
+        # Verify LiveMicrostructureClient requests limit=25 and populates Stealth12hMetrics
+        seen_params: list[tuple[str, dict]] = []
+
+        class _MockLiveClient(LiveMicrostructureClient):
+            def _get_json(self, path, params):
+                seen_params.append((path, dict(params)))
+                if path == "/fapi/v1/klines":
+                    return klines
+                if path == "/futures/data/openInterestHist":
+                    return [{"sumOpenInterestValue": str(10_000_000 + i * 100_000)} for i in range(14)]
+                return []
+
+        live = _MockLiveClient()
+        stealth = live.fetch_12h_stealth_metrics("IDOLUSDT")
+        self.assertIsNotNone(stealth)
+        assert stealth is not None
+        self.assertIn(("/fapi/v1/klines", {"symbol": "IDOLUSDT", "interval": "1h", "limit": 25}), seen_params)
+        self.assertAlmostEqual(stealth.taker_sell_24h_usd or 0.0, 1_440_000.0)
+        self.assertAlmostEqual(stealth.taker_net_24h_usd or 0.0, -480_000.0)
+
+        # Provider injects all 4 keys into extra_signals["microstructure"]
+        provider = MicrostructureSignalProvider(_StubMicrostructureClient(stealth=stealth))
+        snap = _snap("IDOL")
+        ms = provider.collect(CoinConfig(symbol="IDOL", binance_symbol="IDOLUSDT"), snap, ())
+        self.assertAlmostEqual(ms["taker_sell_24h_usd"], 1_440_000.0)
+        self.assertAlmostEqual(ms["taker_sell_24h_tokens"], 14_400.0)
+        self.assertAlmostEqual(ms["taker_net_24h_usd"], -480_000.0)
+        self.assertAlmostEqual(ms["taker_sell_share_24h_pct"], 60.0)
 
 
 if __name__ == "__main__":

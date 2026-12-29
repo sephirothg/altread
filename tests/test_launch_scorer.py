@@ -401,12 +401,27 @@ class TestLaunchScorerAndOptimizations(unittest.TestCase):
             "realized_1h_pct": 0.35,
             "cex_inflow_usd": 180_000.0,
             "cex_inflow_pct": 0.35,
+            "window_24h": {
+                "realized_usd": 220_000.0,
+                "realized_tokens": 12_571.0,
+                "realized_pct": 0.42,
+                "cex_inflow_usd": 180_000.0,
+                "dex_sell_usd": 40_000.0,
+                "hop2_realized_usd": 25_000.0,
+                "redistributed_usd": 30_000.0,
+                "external_inflow_usd": 0.0,
+                "internal_shuffle_usd": 0.0,
+            },
         }
         snap.extra_signals[ms_key] = {
             "regime_4h": "bullish",
             "bar4h_change_pct": 12.0,
             "bar4h_vol_mult_7d": 5.0,
             "oi_change_4h_pct": 20.0,
+            "taker_sell_24h_usd": 9_500_000.0,
+            "taker_sell_24h_tokens": 540_000.0,
+            "taker_net_24h_usd": -1_200_000.0,
+            "taker_sell_share_24h_pct": 54.5,
         }
 
         ev = det.evaluate(CoinConfig(symbol="EVAA", binance_symbol="EVAAUSDT"), snap)
@@ -418,6 +433,17 @@ class TestLaunchScorerAndOptimizations(unittest.TestCase):
         self.assertIn("onchain_cex_inflow", risk_codes)
         self.assertTrue(ev.extra_context["launch_assessment"]["vetoed"])
         self.assertFalse(ev.extra_context["launch_assessment"]["should_alert"])
+
+        # End-to-end Layer 3 contract check: 24h outflow & futures taker sell render coherently
+        mgr = Layer3AlertManager(Layer3Config(quiet_hours_enabled=False, decision_log_path=None), dry_run=True)
+        jud = Layer2Judgment(ev.event_id, "EVAA", True, "链上出货与外所折价共振", "bearish", 0.95)
+        cap, _ = mgr.format_plain_caption(ev, jud)
+        self.assertLessEqual(len(cap), 1024)
+        self.assertIn("链上已变现 22.00万U", cap)
+        self.assertIn("合约主卖 950万U(净-120万U)", cap)
+        html_doc, _ = build_alert_card_html("EVAA", snap, anomalies=ev.anomalies, tier=ev.priority)
+        self.assertIn("24h 链上总出货与资金分列", html_doc)
+        self.assertIn("合约 24h 主卖 / 净流", html_doc)
 
     def test_folks_highlight_precision_trigger_basis_and_sleepy_funding_guard(self) -> None:
         """Exact regression test for FOLKS screenshot: no ghost highlights + explicit trigger value."""
