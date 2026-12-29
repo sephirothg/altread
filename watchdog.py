@@ -69,6 +69,8 @@ class WatchdogConfig:
     backoff_multiplier: float = 2.0
     stable_reset_seconds: float = 300.0
     graceful_shutdown_timeout_seconds: float = 15.0
+    wait_existing_seconds: float = 5.0
+    wait_poll_interval_seconds: float = 0.5
     max_restarts: int | None = None
     prevent_sleep: bool = True
 
@@ -917,6 +919,38 @@ class MonitorWatchdog:
         if stale_note:
             self.logger.warning(stale_note)
 
+        # Quick-restart grace wait: if user closed the old window and immediately reopened
+        # within a few seconds, poll every 0.5s up to wait_existing_seconds (default 5.0s)
+        # before rejecting startup as a duplicate instance.
+        if not acquired and self.config.wait_existing_seconds > 0:
+            wait_total = max(0.0, float(self.config.wait_existing_seconds))
+            poll_step = max(0.05, float(self.config.wait_poll_interval_seconds))
+            first_pid = conflict.pid if conflict is not None else 0
+            first_kind = (
+                "守护进程 (watchdog.py)"
+                if (conflict is not None and conflict.kind == "watchdog")
+                else "监控主进程 (main.py)"
+            )
+            self.logger.info(
+                f"检测到同目录已有{first_kind} PID={first_pid}，等待最多 {wait_total:.1f}s 确认旧实例是否正在退出..."
+            )
+            wait_start = self._monotonic()
+            deadline = wait_start + wait_total
+            while not acquired and not self._stop_event.is_set():
+                remaining = deadline - self._monotonic()
+                if remaining <= 0:
+                    break
+                if self._stop_event.wait(timeout=min(poll_step, remaining)):
+                    break
+                acquired, conflict, retry_stale_note = self.instance_guard.acquire()
+                if retry_stale_note:
+                    self.logger.warning(retry_stale_note)
+            if acquired:
+                elapsed_wait = max(0.0, self._monotonic() - wait_start)
+                self.logger.info(
+                    f"旧实例 PID={first_pid} 已在 {elapsed_wait:.2f}s 内退出，继续正常拉起新监控。"
+                )
+
         if not acquired:
             assert conflict is not None
             kind_label = "守护进程 (watchdog.py)" if conflict.kind == "watchdog" else "监控主进程 (main.py)"
@@ -1101,6 +1135,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Stable uptime in seconds after which failure backoff resets (default: 300)",
     )
     parser.add_argument(
+        "--wait-existing",
+        type=float,
+        default=5.0,
+        help="Seconds to wait for an exiting same-dir instance before rejecting startup (default: 5.0)",
+    )
+    parser.add_argument(
         "--max-restarts",
         type=int,
         default=None,
@@ -1132,6 +1172,7 @@ def main(argv: list[str] | None = None) -> int:
         initial_backoff_seconds=max(0.0, args.initial_backoff),
         max_backoff_seconds=max(0.0, args.max_backoff),
         stable_reset_seconds=max(0.0, args.stable_reset),
+        wait_existing_seconds=max(0.0, args.wait_existing),
         max_restarts=args.max_restarts,
         prevent_sleep=not args.no_prevent_sleep,
     )

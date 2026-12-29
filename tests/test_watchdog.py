@@ -189,7 +189,11 @@ class TestWatchdog(unittest.TestCase):
                 time.sleep(0.3)
                 self.assertIsNone(existing_proc.poll())
 
-                cfg = wd.WatchdogConfig(base_dir=base, target_script=target)
+                cfg = wd.WatchdogConfig(
+                    base_dir=base,
+                    target_script=target,
+                    wait_existing_seconds=0.0,
+                )
                 logger = wd.WatchdogLogger(cfg.resolved_log_path, echo=False)
                 watchdog = wd.MonitorWatchdog(
                     cfg,
@@ -243,7 +247,12 @@ class TestWatchdog(unittest.TestCase):
                 self.assertTrue(lock_a.exists(), "First watchdog did not create lockfile")
 
                 # Duplicate launch in dir_a must be rejected with EXIT_ALREADY_RUNNING without killing proc_wd.
-                cfg_dup = wd.WatchdogConfig(base_dir=dir_a, target_script=target_a, prevent_sleep=False)
+                cfg_dup = wd.WatchdogConfig(
+                    base_dir=dir_a,
+                    target_script=target_a,
+                    prevent_sleep=False,
+                    wait_existing_seconds=0.0,
+                )
                 dup_wd = wd.MonitorWatchdog(
                     cfg_dup,
                     logger=wd.WatchdogLogger(cfg_dup.resolved_log_path, echo=False),
@@ -283,6 +292,8 @@ class TestWatchdog(unittest.TestCase):
                     deadline_kill = time.monotonic() + 3.0
                     while wd.is_pid_alive(child_pid) and time.monotonic() < deadline_kill:
                         time.sleep(0.05)
+                # Ensure any child spawned right before terminate also releases CWD handle
+                time.sleep(0.15)
 
     def test_stale_zombie_lockfile_is_detected_and_cleaned(self) -> None:
         """Stale lockfiles from dead or PID-recycled processes are automatically cleared."""
@@ -371,6 +382,86 @@ class TestWatchdog(unittest.TestCase):
                     proc.wait(timeout=5.0)
                 except subprocess.TimeoutExpired:
                     proc.kill()
+
+    def test_quick_restart_waits_for_exiting_old_instance_and_starts(self) -> None:
+        """If an existing same-dir instance exits during wait_existing_seconds, watchdog starts cleanly."""
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            ran_marker = base / "started_new.txt"
+            old_script = base / "main.py"
+            # Existing process runs for ~0.45s and exits cleanly; new run writes marker and exits 0.
+            old_script.write_text(
+                "import pathlib, sys, time\n"
+                "if '--new-run' in sys.argv:\n"
+                "    pathlib.Path('started_new.txt').write_text('ok', encoding='utf-8')\n"
+                "    sys.exit(0)\n"
+                "time.sleep(0.45)\n"
+                "sys.exit(0)\n",
+                encoding="utf-8",
+            )
+
+            old_proc = subprocess.Popen([sys.executable, "main.py"], cwd=str(base))
+            try:
+                time.sleep(0.15)
+                self.assertIsNone(old_proc.poll())
+
+                cfg = wd.WatchdogConfig(
+                    base_dir=base,
+                    target_script=old_script,
+                    target_args=("--new-run",),
+                    wait_existing_seconds=2.5,
+                    wait_poll_interval_seconds=0.1,
+                    prevent_sleep=False,
+                )
+                logger = wd.WatchdogLogger(cfg.resolved_log_path, echo=False)
+                watchdog = wd.MonitorWatchdog(cfg, logger=logger, install_signal_handlers=False)
+                rc = watchdog.run()
+                self.assertEqual(rc, wd.EXIT_OK)
+                self.assertTrue(ran_marker.exists())
+                log_text = cfg.resolved_log_path.read_text(encoding="utf-8")
+                self.assertIn("继续正常拉起新监控", log_text)
+            finally:
+                if old_proc.poll() is None:
+                    old_proc.terminate()
+                    old_proc.wait(timeout=5.0)
+
+    def test_quick_restart_rejects_after_wait_timeout_when_old_instance_persists(self) -> None:
+        """If an existing same-dir instance stays alive beyond wait_existing_seconds, reject with exit code 2."""
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            target = base / "main.py"
+            target.write_text("import time\ntime.sleep(30)\n", encoding="utf-8")
+
+            old_proc = subprocess.Popen([sys.executable, "main.py"], cwd=str(base))
+            try:
+                time.sleep(0.25)
+                self.assertIsNone(old_proc.poll())
+
+                cfg = wd.WatchdogConfig(
+                    base_dir=base,
+                    target_script=target,
+                    wait_existing_seconds=0.5,
+                    wait_poll_interval_seconds=0.1,
+                    prevent_sleep=False,
+                )
+                logger = wd.WatchdogLogger(cfg.resolved_log_path, echo=False)
+                watchdog = wd.MonitorWatchdog(cfg, logger=logger, install_signal_handlers=False)
+                t0 = time.monotonic()
+                rc = watchdog.run()
+                elapsed = time.monotonic() - t0
+
+                self.assertEqual(rc, wd.EXIT_ALREADY_RUNNING)
+                self.assertGreaterEqual(elapsed, 0.45)
+                self.assertIsNone(old_proc.poll())
+                log_text = cfg.resolved_log_path.read_text(encoding="utf-8")
+                self.assertIn("确认旧实例是否正在退出", log_text)
+                self.assertIn("拒绝重复启动", log_text)
+            finally:
+                old_proc.terminate()
+                try:
+                    old_proc.wait(timeout=5.0)
+                except subprocess.TimeoutExpired:
+                    old_proc.kill()
 
 
 if __name__ == "__main__":
