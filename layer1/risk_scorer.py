@@ -142,6 +142,11 @@ class RiskScorer:
             if (high_72h is not None and high_72h > 0)
             else snapshot.price
         )
+        mult_30d = (
+            snapshot.price / snapshot.low_30d
+            if snapshot.low_30d is not None and snapshot.low_30d > 0
+            else None
+        )
         max_72h_mult_30d = (
             ref_high_72h / snapshot.low_30d
             if snapshot.low_30d is not None and snapshot.low_30d > 0
@@ -218,7 +223,7 @@ class RiskScorer:
         # backed by acute native OI withdrawal (<= -15%) or severe 1h on-chain/spot dump!
         flash_crash_capital_ok = bool(
             (oi_24h is not None and oi_24h <= -15.0)
-            or (oi_48h is not None and oi_48h <= -15.0)
+            or (oi_48h is not None and oi_48h <= -15.0 and (oi_24h is None or oi_24h <= -8.0))
             or has_severe_onchain
             or cx_critical_dump
         )
@@ -389,9 +394,22 @@ class RiskScorer:
         # Dimension 3: Capital / Native-OI (48h & 24h Acute) / Spot or On-Chain
         # ------------------------------------------------------------------
         dim_capital = False
+        has_oi_48h_unwind = bool(oi_48h is not None and oi_48h <= -15.0)
+        has_oi_24h_unwind = bool(
+            oi_24h is not None
+            and oi_24h <= -12.0
+            and (drawdown_72h_pct is None or drawdown_72h_pct <= -10.0)
+        )
+        has_short_waterfall = bool(
+            (two_4h_e50 or (two_4h_e20 and regime_4h == "bearish"))
+            and (
+                (oi_48h is not None and oi_48h >= 15.0)
+                or (oi_24h is not None and oi_24h >= 15.0)
+            )
+        )
 
         # 3A) 48h native-coin OI net withdrawal (<= -15%)
-        if oi_48h is not None and oi_48h <= -15.0:
+        if has_oi_48h_unwind:
             dim_capital = True
             factors.append(
                 RiskFactorHit(
@@ -403,11 +421,7 @@ class RiskScorer:
                 )
             )
         # 3B) 24h acute native-coin OI withdrawal (<= -12% with >= -10% drawdown from 72h high)
-        elif (
-            oi_24h is not None
-            and oi_24h <= -12.0
-            and (drawdown_72h_pct is None or drawdown_72h_pct <= -10.0)
-        ):
+        elif has_oi_24h_unwind:
             dim_capital = True
             factors.append(
                 RiskFactorHit(
@@ -419,10 +433,7 @@ class RiskScorer:
                 )
             )
         # 3C) Post-EMA50 breakdown native-coin OI reverse surge (>= +15% short waterfall)
-        elif (two_4h_e50 or (two_4h_e20 and regime_4h == "bearish")) and (
-            (oi_48h is not None and oi_48h >= 15.0)
-            or (oi_24h is not None and oi_24h >= 15.0)
-        ):
+        if has_short_waterfall:
             dim_capital = True
             ref_oi = oi_48h if (oi_48h is not None and oi_48h >= 15.0) else (oi_24h or 0.0)
             factors.append(
@@ -447,6 +458,49 @@ class RiskScorer:
                     dimension="capital",
                 )
             )
+
+        # v2.2 Fix 1: If Dim 3 relies ONLY on 48h OI unwind while 24h OI unwind has already cooled
+        # (oi_24h > -8.0%) without short-waterfall, severe 1h on-chain inflow, or cross-exchange dump,
+        # keep P1 warning but do not promote to P0 (prevents stale pre-bounce P0 alerts).
+        oi_48h_only_cooled_24h = bool(
+            has_oi_48h_unwind
+            and oi_24h is not None
+            and oi_24h > -8.0
+            and not has_short_waterfall
+            and not has_severe_onchain
+            and not cx_nuclear_dump
+            and not cx_critical_dump
+            and not cx_warn_discount
+        )
+
+        # v2.2 Fix 2: When high-zone eligibility relies on 72h memory (current mult_30d < 1.8),
+        # upgrading to P0 requires either fresh 24h price breakdown OR acute 24h capital acceleration.
+        in_memory_only_high_zone = bool(
+            high_zone and (mult_30d is None or mult_30d < 1.8)
+        )
+        low_24h = _sf(ms.get("low_24h"))
+        prior_24h_low_close = _sf(ms.get("prior_24h_low_close"))
+        making_24h_new_low = bool(
+            (low_24h is not None and low_24h > 0 and snapshot.price <= low_24h * 1.01)
+            or (
+                prior_24h_low_close is not None
+                and prior_24h_low_close > 0
+                and snapshot.price < prior_24h_low_close
+            )
+            or (low_24h is None and prior_24h_low_close is None)
+        )
+        acute_24h_capital_accel = bool(
+            (oi_24h is not None and oi_24h <= -12.0)
+            or has_short_waterfall
+            or has_severe_onchain
+            or cx_nuclear_dump
+            or cx_critical_dump
+        )
+        memory_high_zone_p0_ok = bool(
+            not in_memory_only_high_zone
+            or making_24h_new_low
+            or acute_24h_capital_accel
+        )
 
         # 3E) Cross-exchange external spot detachment / dump
         if cx_nuclear_dump:
@@ -571,12 +625,25 @@ class RiskScorer:
             note_zh = f"当根4H暴力反包({bar4h_chg:+.1f}%)，拦截滞后洗盘警报"
         elif cx_nuclear_dump:
             tier = "P0"
-        elif flash_crash_break:
+        elif flash_crash_break and memory_high_zone_p0_ok:
             tier = "P0"
         elif high_zone and has_pullback and resonance_dims == 3 and active_selloff_momentum:
-            tier = "P0"
+            if oi_48h_only_cooled_24h:
+                tier = "P1"
+                dampened_from_p0 = True
+                note_zh = f"48h撤仓但24h已缓和(24h OI {oi_24h:+.1f}%)，降级P1预警观察"
+            elif not memory_high_zone_p0_ok:
+                tier = "P1"
+                dampened_from_p0 = True
+                note_zh = "72h记忆高位区未创24h新低且无24h撤仓加速，降级P1观察"
+            else:
+                tier = "P0"
         elif high_zone and cx_critical_dump and (dim_structure or dim_chips or has_severe_onchain):
             tier = "P0"
+        elif flash_crash_break:
+            tier = "P1"
+            dampened_from_p0 = True
+            note_zh = "72h记忆高位区急杀未创24h新低且无24h撤仓加速，降级P1观察"
         elif cx_critical_dump:
             tier = "P1"
         elif blowoff_dump_p1:

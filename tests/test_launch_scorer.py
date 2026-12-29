@@ -729,6 +729,58 @@ class TestLaunchScorerAndOptimizations(unittest.TestCase):
         self.assertFalse(high_gls_ok.fake_breakout_trap)
         self.assertTrue(high_gls_ok.should_alert)
 
+    def test_v22_low_7d_close_avoids_single_wick_false_penalty_while_blocking_solid_chase(self) -> None:
+        scorer = LaunchScorer()
+        common_ms = {
+            "regime_4h": "bullish",
+            "ema_ribbon_gap_pct": 4.0,
+            "broke_7d_high": True,
+            "bar4h_open": 0.057,
+            "bar4h_close": 0.065,
+            "bar4h_change_pct": 14.0,
+            "bar4h_vol_mult_7d": 5.2,
+            "oi_change_4h_pct": 14.0,
+            "oi_change_12h_pct": 16.0,
+            "ls_change_4h_pct": -8.0,
+        }
+        # 1) One-off deep washout wick (low_7d=0.036 -> 1.58x) vs solid close low (low_7d_close=0.044 -> 1.30x)
+        # -> NO -20% overextension penalty, fires alert cleanly!
+        wick_case = scorer.evaluate(
+            _snap(
+                "SKYAI",
+                price=0.065,
+                long_short_ratio=1.15,
+                top_trader_ls=1.40,
+                ms={**common_ms, "low_7d": 0.036, "low_7d_close": 0.044},
+            )
+        )
+        self.assertTrue(wick_case.should_alert)
+        self.assertNotIn("extended_above_7d_low", [f.code for f in wick_case.factors])
+
+        # 2) Multi-day solid climb (low_7d_close=0.037 -> 1.54x >= 1.40x) -> still applies -20% penalty!
+        solid_chase = scorer.evaluate(
+            _snap(
+                "CATI",
+                price=0.065,
+                long_short_ratio=1.15,
+                top_trader_ls=1.40,
+                ms={**common_ms, "low_7d": 0.036, "low_7d_close": 0.037},
+            )
+        )
+        self.assertIn("extended_above_7d_low", [f.code for f in solid_chase.factors])
+
+        # 3) Missing low_7d_close -> gracefully falls back to low_7d (0.036 -> 1.58x >= 1.40x)
+        fallback = scorer.evaluate(
+            _snap(
+                "CATI",
+                price=0.065,
+                long_short_ratio=1.15,
+                top_trader_ls=1.40,
+                ms={**common_ms, "low_7d": 0.036},
+            )
+        )
+        self.assertIn("extended_above_7d_low", [f.code for f in fallback.factors])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -66,6 +66,7 @@ def _snap(
     price: float = 0.10,
     oi: float = 10_000_000.0,
     low_30d: float | None = 0.08,
+    high_30d: float | None = None,
     upper_wick_pct: float | None = 1.0,
     taker_ratio: float | None = 1.0,
     global_ls: float | None = 1.0,
@@ -91,7 +92,7 @@ def _snap(
         open_interest_value=oi * price,
         interval_volume=100_000.0,
         low_30d=low_30d,
-        high_30d=price * 1.1,
+        high_30d=high_30d if high_30d is not None else price * 1.1,
         daily_upper_wick_pct=upper_wick_pct,
         taker_buy_sell_ratio=taker_ratio,
         long_short_ratio=global_ls,
@@ -359,6 +360,87 @@ class TestRiskScorer(unittest.TestCase):
         self.assertIsNotNone(ev_step)
         assert ev_step is not None
         self.assertEqual(ev_step.priority, "P0")
+
+    def test_v22_oi48h_only_cooled_24h_downgrades_p0_to_p1_unless_waterfall_or_onchain(self) -> None:
+        scorer = RiskScorer()
+        cfg = Layer1Config()
+        base_ms = {
+            "regime_4h": "bearish",
+            "ema20_4h": 0.11,
+            "ema50_4h": 0.10,
+            "high_72h": 0.14,
+            "bar4h_change_pct": -4.0,
+            "two_4h_below_ema20": True,
+            "two_4h_below_ema50": True,
+            "ls_change_48h_pct": 45.0,
+            "tls_change_48h_pct": 2.0,
+            "oi_change_48h_pct": -22.0,
+            "oi_change_24h_pct": -3.5,  # 24h unwind already cooled (> -8%)
+        }
+        # 1) Stale 48h unwind with cooled 24h OI -> downgraded from P0 to P1
+        snap_cooled = _snap(symbol="SKYAI", price=0.085, low_30d=0.04, high_30d=0.14)
+        snap_cooled.extra_signals["microstructure"] = dict(base_ms)
+        res_cooled = scorer.evaluate(snap_cooled, [], cfg)
+        self.assertEqual(res_cooled.tier, "P1")
+        self.assertTrue(res_cooled.dampened_from_p0)
+
+        # 2) Still actively unwinding over 24h (oi_24h <= -8%) -> remains P0
+        snap_active = _snap(symbol="SKYAI", price=0.085, low_30d=0.04, high_30d=0.14)
+        snap_active.extra_signals["microstructure"] = {**base_ms, "oi_change_24h_pct": -10.5}
+        self.assertEqual(scorer.evaluate(snap_active, [], cfg).tier, "P0")
+
+        # 3) Cooled 24h OI BUT severe 1h on-chain inflow present -> remains P0
+        snap_oc = _snap(
+            symbol="SKYAI",
+            price=0.085,
+            low_30d=0.04,
+            high_30d=0.14,
+            onchain={"realized_1h_pct": 0.45, "realized_1h_usd": 180_000.0},
+        )
+        snap_oc.extra_signals["microstructure"] = dict(base_ms)
+        self.assertEqual(scorer.evaluate(snap_oc, [], cfg).tier, "P0")
+
+        # 4) 48h OI negative BUT 24h OI reversed >= +15% below EMA50 (short waterfall) -> remains P0
+        snap_wf = _snap(symbol="SKYAI", price=0.085, low_30d=0.04, high_30d=0.14)
+        snap_wf.extra_signals["microstructure"] = {**base_ms, "oi_change_24h_pct": 20.0}
+        res_wf = scorer.evaluate(snap_wf, [], cfg)
+        self.assertEqual(res_wf.tier, "P0")
+        self.assertIn("oi_native_short_waterfall", [f.code for f in res_wf.factors])
+
+    def test_v22_memory_only_high_zone_p0_requires_24h_new_low_or_24h_capital_accel(self) -> None:
+        scorer = RiskScorer()
+        cfg = Layer1Config()
+        # Memory-only high zone: high_72h/low_30d = 2.16x >= 1.8x, but current price/low_30d = 1.75x < 1.8x
+        base_ms = {
+            "regime_4h": "bearish",
+            "ema20_4h": 0.0095,
+            "ema50_4h": 0.0092,
+            "high_72h": 0.0108,
+            "low_24h": 0.00850,
+            "prior_24h_low_close": 0.00865,
+            "bar4h_change_pct": -3.0,
+            "two_4h_below_ema20": True,
+            "ls_change_48h_pct": 60.0,
+            "tls_change_48h_pct": 5.0,
+            "oi_change_48h_pct": -24.0,
+            "oi_change_24h_pct": -9.0,  # <= -8% (passes Fix 1) but > -12% (not 24h accel)
+        }
+        # 1) Consolidating above 24h low without 24h capital acceleration -> stays P1
+        snap_flat = _snap(symbol="FOUR", price=0.00876, low_30d=0.005, high_30d=0.0108)
+        snap_flat.extra_signals["microstructure"] = dict(base_ms)
+        res_flat = scorer.evaluate(snap_flat, [], cfg)
+        self.assertEqual(res_flat.tier, "P1")
+        self.assertTrue(res_flat.dampened_from_p0)
+
+        # 2) Breaking to fresh 24h new low (<= low_24h * 1.01) -> upgrades to P0
+        snap_low = _snap(symbol="FOUR", price=0.00852, low_30d=0.005, high_30d=0.0108)
+        snap_low.extra_signals["microstructure"] = dict(base_ms)
+        self.assertEqual(scorer.evaluate(snap_low, [], cfg).tier, "P0")
+
+        # 3) Price above 24h low BUT acute 24h OI unwind (<= -12%) -> upgrades to P0
+        snap_accel = _snap(symbol="FOUR", price=0.00876, low_30d=0.005, high_30d=0.0108)
+        snap_accel.extra_signals["microstructure"] = {**base_ms, "oi_change_24h_pct": -14.5}
+        self.assertEqual(scorer.evaluate(snap_accel, [], cfg).tier, "P0")
 
 
 class TestQuietHoursAndTierCooldowns(unittest.TestCase):

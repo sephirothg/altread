@@ -83,10 +83,13 @@ class Regime4hMetrics:
     ema_ribbon_gap_pct: float | None = None
     washout_low_72h: float | None = None
     prior_24h_high: float | None = None
+    low_24h: float | None = None
+    prior_24h_low_close: float | None = None
     high_3d: float | None = None
     high_72h: float | None = None
     high_7d: float | None = None
     low_7d: float | None = None
+    low_7d_close: float | None = None
     bar4h_open: float | None = None
     bar4h_high: float | None = None
     bar4h_low: float | None = None
@@ -301,10 +304,13 @@ class LiveMicrostructureClient(MicrostructureDataClient):
             valid_bars = [k for k in klines if isinstance(k, list) and len(k) >= 8 and float(k[1]) > 0]
             washout_low_72h: float | None = None
             prior_24h_high: float | None = None
+            low_24h: float | None = None
+            prior_24h_low_close: float | None = None
             high_3d: float | None = None
             high_72h: float | None = None
             high_7d: float | None = None
             low_7d: float | None = None
+            low_7d_close: float | None = None
             b_o = b_h = b_l = b_c = b_qv = avg_v = avg_v7d = b_chg = b_vmult = b_vmult7d = v24_vs_7d = None
             broke_3d = False
             broke_7d = False
@@ -347,16 +353,22 @@ class LiveMicrostructureClient(MicrostructureDataClient):
 
                 lows18 = [float(k[3]) for k in prior18 if float(k[3]) > 0]
                 highs6 = [float(k[2]) for k in prior6 if float(k[2]) > 0]
+                lows6 = [float(k[3]) for k in prior6 if float(k[3]) > 0]
+                closes6 = [float(k[4]) for k in prior6 if float(k[4]) > 0]
                 highs18 = [float(k[2]) for k in prior18 if float(k[2]) > 0]
                 highs18_incl = [float(k[2]) for k in valid_bars[-18:] if float(k[2]) > 0]
                 highs42 = [float(k[2]) for k in prior42 if float(k[2]) > 0]
                 lows42 = [float(k[3]) for k in prior42 if float(k[3]) > 0]
+                closes42 = [float(k[4]) for k in prior42 if float(k[4]) > 0]
                 washout_low_72h = min(lows18) if lows18 else None
                 prior_24h_high = max(highs6) if highs6 else None
+                low_24h = min(lows6) if lows6 else None
+                prior_24h_low_close = min(closes6) if closes6 else None
                 high_3d = max(highs18) if highs18 else None
                 high_72h = max(highs18_incl) if highs18_incl else high_3d
                 high_7d = max(highs42) if highs42 else None
                 low_7d = min(lows42) if lows42 else None
+                low_7d_close = min(closes42) if closes42 else None
                 broke_3d = bool(high_3d and b_c > high_3d)
                 broke_7d = bool(high_7d and b_c > high_7d)
 
@@ -369,10 +381,13 @@ class LiveMicrostructureClient(MicrostructureDataClient):
                 ema_ribbon_gap_pct=ema_ribbon_gap_pct,
                 washout_low_72h=washout_low_72h,
                 prior_24h_high=prior_24h_high,
+                low_24h=low_24h,
+                prior_24h_low_close=prior_24h_low_close,
                 high_3d=high_3d,
                 high_72h=high_72h,
                 high_7d=high_7d,
                 low_7d=low_7d,
+                low_7d_close=low_7d_close,
                 bar4h_open=b_o,
                 bar4h_high=b_h,
                 bar4h_low=b_l,
@@ -719,10 +734,13 @@ class MicrostructureSignalProvider(SignalProvider):
                     "ema_ribbon_gap_pct": regime_4h.ema_ribbon_gap_pct,
                     "washout_low_72h": regime_4h.washout_low_72h,
                     "prior_24h_high": regime_4h.prior_24h_high,
+                    "low_24h": regime_4h.low_24h,
+                    "prior_24h_low_close": regime_4h.prior_24h_low_close,
                     "high_3d": regime_4h.high_3d,
                     "high_72h": regime_4h.high_72h,
                     "high_7d": regime_4h.high_7d,
                     "low_7d": regime_4h.low_7d,
+                    "low_7d_close": regime_4h.low_7d_close,
                     "bar4h_open": regime_4h.bar4h_open,
                     "bar4h_high": regime_4h.bar4h_high,
                     "bar4h_low": regime_4h.bar4h_low,
