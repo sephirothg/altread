@@ -1,21 +1,23 @@
 """Pure-Python 3-dimensional independent resonance risk scorer for Layer 1 (0 LLM cost).
 
-Eliminates weak-factor point padding ("wolf-cry" P0 spam) by requiring independent
-multi-dimensional confirmation before escalating to P1 (2/3 dims) or P0 (3/3 dims):
-  - Precondition gate (0 pts): elevated price zone (price >= 1.8x 30d low) with
-    substantive pullback/breakdown (never awards standalone points).
-  - Dim 1 (Structure): >= 2 consecutive closed 4H candles below EMA20/EMA50
-    (or critical external spot detachment >= 8% with price weakness).
-  - Dim 2 (Chip handoff): 24h-48h retail GLS relative surge >= +20% (or fresh
-    cross above 1.0) while top-trader TLS is flat/falling (not following).
-  - Dim 3 (Capital / OI / Spot confirmation): 48h native-coin OI net unwind
-    <= -15%, OR post-EMA50 breakdown 24h-48h native-coin OI short buildup >= +15%,
-    OR fresh 1h non-mirror realized CEX/DEX outflow >= severe USD floor ($150k cap),
-    OR external spot discount >= 4%.
-
-High-false-positive single indicators (static high zone, positive funding,
-un-realized on-chain fan-out splits, stale 24h on-chain ledger, lagged Smart Money,
-static high GLS, isolated 15m/1m drops) are strictly excluded from P0 point padding.
+Eliminates weak-factor point padding ("wolf-cry" P0 spam) while preserving high recall
+on genuine top-distribution crashes & flash-crash waterfalls:
+  - Precondition gate (0 pts): 72h high-zone memory (max_72h_high / low_30d >= 1.8) so a
+    violent single-bar crash never erases exit eligibility.
+  - Anti-V-rebound guard: if the current 4H bar is rebounding >= +5.0%, suppress lagged
+    P0/P1 washout alerts (unless nuclear >=15% external spot detachment is active).
+  - Dim 1 (Structure): >= 2 consecutive closed 4H candles below EMA20/EMA50, OR
+    flash-crash fast-track (single 4H <= -15% below EMA20 + 24h/48h native OI <= -15%
+    or severe 1h on-chain inflow), OR critical external spot detachment >= 8% with breakdown.
+  - Dim 2 (Chip handoff): 24h-48h retail GLS relative surge >= +20% (or fresh cross > 1.0)
+    within trailing 12h stagger window while TLS is not following (TLS gate relaxed during
+    heavy native OI unwind <= -20% / 24h <= -15% paired with 2x4H EMA break).
+  - Dim 3 (Capital / Native OI / Spot confirmation): 48h native-coin OI <= -15%, OR
+    24h acute native-coin OI <= -12% with >= -10% drawdown from 72h high, OR post-EMA50
+    native-coin OI reverse surge >= +15% (short waterfall), OR fresh 1h non-mirror realized
+    CEX/DEX outflow >= severe USD floor ($150k cap), OR external spot discount >= 4%.
+  - Strict P1 pullback gate: requires 72h high-zone, drawdown from 72h high <= -10%,
+    close below 4H EMA20, and bar4h_change_pct < +5% (eliminates sideways P1 spam).
 """
 
 from __future__ import annotations
@@ -71,7 +73,9 @@ class RiskAssessment:
             "trend_supported": self.trend_supported,
             "hard_exit": self.tier == "P0" and (
                 self.score >= 8 or any(f.code in {
-                    "cross_exchange_spot_dump", "cross_exchange_spot_dump_extreme"
+                    "cross_exchange_spot_dump",
+                    "cross_exchange_spot_dump_extreme",
+                    "struct_flash_crash_break",
                 } for f in self.factors)
             ),
             "tier": self.tier,
@@ -130,10 +134,16 @@ class RiskScorer:
         onchain = onchain if isinstance(onchain, dict) else {}
 
         # ------------------------------------------------------------------
-        # Precondition Gate (0 points): High Zone (>= 1.8x 30d low) + pullback
+        # Precondition Gate (0 pts): 72h High-Zone Memory + Pullback + Anti-V-Rebound
         # ------------------------------------------------------------------
-        price_mult_30d = (
-            snapshot.price / snapshot.low_30d
+        high_72h = _sf(ms.get("high_72h")) or _sf(ms.get("high_3d"))
+        ref_high_72h = (
+            max(high_72h, snapshot.price)
+            if (high_72h is not None and high_72h > 0)
+            else snapshot.price
+        )
+        max_72h_mult_30d = (
+            ref_high_72h / snapshot.low_30d
             if snapshot.low_30d is not None and snapshot.low_30d > 0
             else None
         )
@@ -142,7 +152,15 @@ class RiskScorer:
             if snapshot.high_30d is not None and snapshot.high_30d > 0
             else None
         )
-        high_zone = bool(price_mult_30d is not None and price_mult_30d >= 1.8)
+        drawdown_72h_pct = (
+            (snapshot.price / ref_high_72h - 1.0) * 100.0
+            if (high_72h is not None and high_72h > 0 and ref_high_72h > 0)
+            else drawdown_30d_pct
+        )
+        high_zone = bool(max_72h_mult_30d is not None and max_72h_mult_30d >= 1.8)
+
+        bar4h_chg = _sf(ms.get("bar4h_change_pct"))
+        v_rebound_now = bool(bar4h_chg is not None and bar4h_chg >= 5.0)
 
         # Extract cross-exchange spot metrics early (used in Dim 1 & Dim 3)
         cx_valid = cx.get("status") not in (None, "unavailable")
@@ -165,10 +183,19 @@ class RiskScorer:
         )
         cx_warn_discount = bool(cx_valid and eff_prem >= 4.0)
 
+        # Extract native OI & 1h on-chain early (needed for flash-crash fast-track & TLS relaxation)
+        oi_24h = _sf(ms.get("oi_change_24h_pct"))
+        oi_48h = _sf(ms.get("oi_change_48h_pct"))
+        in_pct = float(onchain.get("realized_1h_pct", onchain.get("cex_inflow_pct") or 0.0)) if onchain else 0.0
+        in_usd = float(onchain.get("realized_1h_usd", onchain.get("cex_inflow_usd") or 0.0)) if onchain else 0.0
+        has_severe_onchain = in_usd >= adaptive.onchain_1h_severe_usd
+
         # ------------------------------------------------------------------
-        # Dimension 1: Structural Breakdown (2x closed 4H < EMA20/50)
+        # Dimension 1: Structural Breakdown (2x closed 4H < EMA20/50 OR Flash-Crash)
         # ------------------------------------------------------------------
         regime_4h = str(ms.get("regime_4h") or "unknown")
+        ema20_4h = _sf(ms.get("ema20_4h"))
+        ema50_4h = _sf(ms.get("ema50_4h"))
         two_4h_e20 = bool(ms.get("two_4h_below_ema20"))
         two_4h_e50 = bool(ms.get("two_4h_below_ema50"))
         e20_streak = int(ms.get("closed_below_ema20_streak") or (2 if two_4h_e20 else 0))
@@ -176,8 +203,46 @@ class RiskScorer:
         bar15m_cls = str(ms.get("bar15m_classification") or "none")
         bar15m_solid = bar15m_cls == "solid_breakdown"
 
+        below_ema20 = bool(
+            (ema20_4h is not None and ema20_4h > 0 and snapshot.price < ema20_4h)
+            or two_4h_e20
+            or two_4h_e50
+            or regime_4h == "bearish"
+        )
+        below_ema50 = bool(
+            (ema50_4h is not None and ema50_4h > 0 and snapshot.price < ema50_4h)
+            or two_4h_e50
+        )
+
+        # Flash-crash fast-track: do not wait 8h-60h for a 2nd 4H bar during a violent -15%+ rug bar
+        # backed by acute native OI withdrawal (<= -15%) or severe 1h on-chain/spot dump!
+        flash_crash_capital_ok = bool(
+            (oi_24h is not None and oi_24h <= -15.0)
+            or (oi_48h is not None and oi_48h <= -15.0)
+            or has_severe_onchain
+            or cx_critical_dump
+        )
+        flash_crash_break = bool(
+            high_zone
+            and bar4h_chg is not None
+            and bar4h_chg <= -15.0
+            and (below_ema20 or below_ema50)
+            and flash_crash_capital_ok
+        )
+
         dim_structure = False
-        if two_4h_e50:
+        if flash_crash_break:
+            dim_structure = True
+            factors.append(
+                RiskFactorHit(
+                    code="struct_flash_crash_break",
+                    points=3,
+                    label_zh=f"单4H急崩破位({bar4h_chg:+.1f}%)+资金骤撤",
+                    detail=f"Flash-crash 4H {bar4h_chg:+.2f}% below EMA20/50 with capital exit",
+                    dimension="structure",
+                )
+            )
+        elif two_4h_e50:
             dim_structure = True
             factors.append(
                 RiskFactorHit(
@@ -202,12 +267,12 @@ class RiskScorer:
         elif cx_critical_dump and (regime_4h == "bearish" or bar15m_solid or cx_nuclear_dump):
             dim_structure = True
 
-        # Substantive pullback check (prevent P0 right at fresh ATH unless 4H structure already broke or CX nuclear)
+        # Substantive pullback check (prevent P0 right at fresh ATH unless structure broke or CX nuclear)
         has_pullback = bool(
             dim_structure
             or cx_nuclear_dump
-            or drawdown_30d_pct is None
-            or drawdown_30d_pct <= -8.0
+            or drawdown_72h_pct is None
+            or drawdown_72h_pct <= -8.0
         )
 
         # Auxiliary short-horizon price weakness (NEVER satisfies Dim 1 alone for P0)
@@ -259,27 +324,41 @@ class RiskScorer:
 
         # ------------------------------------------------------------------
         # Dimension 2: Chip Handoff / Retail Takeover (24h-48h GLS surge >= +20%
-        # or fresh cross > 1.0, while TLS is flat/down; static GLS & lagged SM removed)
+        # within trailing 12h stagger window, or fresh cross > 1.0; TLS check relaxed
+        # on heavy OI unwind <= -20% / 24h <= -15% with 2x4H EMA breakdown)
         # ------------------------------------------------------------------
         ls_24h = _sf(ms.get("ls_change_24h_pct"))
         ls_48h = _sf(ms.get("ls_change_48h_pct"))
+        max_ls_12h = _sf(ms.get("max_ls_surge_12h_pct"))
         gls_now = _sf(ms.get("gls_now")) or snapshot.long_short_ratio
         gls_prev_24h = _sf(ms.get("gls_prev_24h"))
+        gls_crossed_1_12h = bool(ms.get("gls_crossed_1_recent_12h"))
         tls_24h = _sf(ms.get("tls_change_24h_pct"))
         tls_48h = _sf(ms.get("tls_change_48h_pct"))
 
-        gls_surge_candidates = [v for v in (ls_24h, ls_48h) if v is not None]
+        gls_surge_candidates = [v for v in (ls_24h, ls_48h, max_ls_12h) if v is not None]
         max_gls_surge = max(gls_surge_candidates) if gls_surge_candidates else None
         tls_candidates = [v for v in (tls_24h, tls_48h) if v is not None]
         max_tls_chg = max(tls_candidates) if tls_candidates else None
 
         gls_crossed_1 = bool(
-            gls_now is not None
-            and gls_prev_24h is not None
-            and gls_prev_24h < 1.0 <= gls_now
+            gls_crossed_1_12h
+            or (
+                gls_now is not None
+                and gls_prev_24h is not None
+                and gls_prev_24h < 1.0 <= gls_now
+            )
+        )
+        heavy_unwind_with_break = bool(
+            (two_4h_e20 or two_4h_e50)
+            and (
+                (oi_48h is not None and oi_48h <= -20.0)
+                or (oi_24h is not None and oi_24h <= -15.0)
+            )
         )
         tls_not_following = (
-            max_tls_chg is None
+            heavy_unwind_with_break
+            or max_tls_chg is None
             or max_tls_chg < 15.0
             or (max_gls_surge is not None and max_tls_chg < max_gls_surge * 0.5)
         )
@@ -288,11 +367,14 @@ class RiskScorer:
         if ((max_gls_surge is not None and max_gls_surge >= 20.0) or gls_crossed_1) and tls_not_following:
             dim_chips = True
             if max_gls_surge is not None and max_gls_surge >= 20.0:
-                lbl = f"散户多空比飙升({max_gls_surge:+.0f}%，大户未跟)"
+                suffix = "，重撤仓确认" if heavy_unwind_with_break else "，大户未跟"
+                lbl = f"散户多空比飙升({max_gls_surge:+.0f}%{suffix})"
                 det = f"Retail GLS surged {max_gls_surge:+.1f}% (TLS {max_tls_chg if max_tls_chg is not None else 'NA'})"
             else:
-                lbl = f"散户多空比上穿1.0接盘({gls_prev_24h:.2f}→{gls_now:.2f})"
-                det = f"Retail GLS crossed above 1.0 ({gls_prev_24h:.2f}->{gls_now:.2f})"
+                prev_s = f"{gls_prev_24h:.2f}→" if gls_prev_24h is not None else ""
+                now_s = f"{gls_now:.2f}" if gls_now is not None else ">1.0"
+                lbl = f"散户多空比上穿1.0接盘({prev_s}{now_s})"
+                det = f"Retail GLS crossed above 1.0 ({prev_s}{now_s})"
             factors.append(
                 RiskFactorHit(
                     code="retail_gls_surge_handoff",
@@ -304,15 +386,9 @@ class RiskScorer:
             )
 
         # ------------------------------------------------------------------
-        # Dimension 3: Capital / Native-OI / Verified Spot or On-Chain Confirmation
+        # Dimension 3: Capital / Native-OI (48h & 24h Acute) / Spot or On-Chain
         # ------------------------------------------------------------------
-        oi_24h = _sf(ms.get("oi_change_24h_pct"))
-        oi_48h = _sf(ms.get("oi_change_48h_pct"))
-        in_pct = float(onchain.get("realized_1h_pct", onchain.get("cex_inflow_pct") or 0.0)) if onchain else 0.0
-        in_usd = float(onchain.get("realized_1h_usd", onchain.get("cex_inflow_usd") or 0.0)) if onchain else 0.0
-
         dim_capital = False
-        has_severe_onchain = False
 
         # 3A) 48h native-coin OI net withdrawal (<= -15%)
         if oi_48h is not None and oi_48h <= -15.0:
@@ -326,7 +402,23 @@ class RiskScorer:
                     dimension="capital",
                 )
             )
-        # 3B) Post-EMA50 breakdown native-coin OI reverse surge (>= +15% short waterfall)
+        # 3B) 24h acute native-coin OI withdrawal (<= -12% with >= -10% drawdown from 72h high)
+        elif (
+            oi_24h is not None
+            and oi_24h <= -12.0
+            and (drawdown_72h_pct is None or drawdown_72h_pct <= -10.0)
+        ):
+            dim_capital = True
+            factors.append(
+                RiskFactorHit(
+                    code="oi_native_24h_unwind",
+                    points=2,
+                    label_zh=f"24h币本位持仓急撤({oi_24h:+.1f}%)",
+                    detail=f"24h acute native-coin OI contracted {oi_24h:+.2f}% (dd72h={drawdown_72h_pct})",
+                    dimension="capital",
+                )
+            )
+        # 3C) Post-EMA50 breakdown native-coin OI reverse surge (>= +15% short waterfall)
         elif (two_4h_e50 or (two_4h_e20 and regime_4h == "bearish")) and (
             (oi_48h is not None and oi_48h >= 15.0)
             or (oi_24h is not None and oi_24h >= 15.0)
@@ -343,10 +435,9 @@ class RiskScorer:
                 )
             )
 
-        # 3C) Fresh 1h non-mirror realized CEX/DEX cash-out (>= severe USD floor, e.g. $150k cap)
-        if in_usd >= adaptive.onchain_1h_severe_usd:
+        # 3D) Fresh 1h non-mirror realized CEX/DEX cash-out (>= severe USD floor, e.g. $150k cap)
+        if has_severe_onchain:
             dim_capital = True
-            has_severe_onchain = True
             factors.append(
                 RiskFactorHit(
                     code="onchain_cex_inflow",
@@ -357,7 +448,7 @@ class RiskScorer:
                 )
             )
 
-        # 3D) Cross-exchange external spot detachment / dump
+        # 3E) Cross-exchange external spot detachment / dump
         if cx_nuclear_dump:
             dim_capital = True
             ref_v = worst_venue if worst_prem > eff_prem else lead_venue
@@ -413,7 +504,7 @@ class RiskScorer:
             )
 
         # ------------------------------------------------------------------
-        # Independent 3-Dimension Resonance Aggregation
+        # Independent 3-Dimension Resonance Aggregation + V-Rebound & P1 Pullback Gates
         # ------------------------------------------------------------------
         resonance_labels: list[str] = []
         if dim_structure:
@@ -426,22 +517,73 @@ class RiskScorer:
 
         total_score = sum(f.points for f in factors)
 
-        # Tier gate: NO weak-factor point padding!
-        # P0 requires:
-        #   - Nuclear cross-exchange detachment (>= 15% / >= 20% worst major), OR
-        #   - High zone + pullback + ALL 3 independent dimensions (Structure + Chips + Capital), OR
-        #   - High zone + critical external spot dump (>= 8%) + at least one other independent dim/severe onchain
-        if cx_nuclear_dump:
+        # Strict P1 pullback gate: eliminates sideways P1 false alarms (STAR/GWEI/龙虾)
+        px_12h = _sf(ms.get("px_change_12h_pct"))
+        bar4h_vm7d = _sf(ms.get("bar4h_vol_mult_7d"))
+        active_selloff_momentum = bool(
+            (bar4h_chg is not None and bar4h_chg <= -2.0)
+            or (px_12h is not None and px_12h <= -5.0)
+            or two_4h_e50
+            or bar15m_solid
+            or has_1m_oi_unwind
+            or has_severe_onchain
+            or cx_critical_dump
+            or cx_warn_discount
+            or (bar4h_chg is None and px_12h is None)
+        )
+        # Blow-off reversal dump (single 4H <= -15% with >= -20% dd72 & extreme volume >= 8x)
+        blowoff_dump_p1 = bool(
+            high_zone
+            and not flash_crash_break
+            and bar4h_chg is not None
+            and bar4h_chg <= -15.0
+            and drawdown_72h_pct is not None
+            and drawdown_72h_pct <= -20.0
+            and bar4h_vm7d is not None
+            and bar4h_vm7d >= 8.0
+        )
+        if blowoff_dump_p1:
+            factors.append(
+                RiskFactorHit(
+                    code="blowoff_reversal_dump",
+                    points=2,
+                    label_zh=f"高位放量长阴急杀({bar4h_chg:+.1f}%·{bar4h_vm7d:.0f}x量)",
+                    detail=f"High-zone blow-off reversal 4H {bar4h_chg:+.2f}% on {bar4h_vm7d:.1f}x 7d vol",
+                    dimension="structure",
+                )
+            )
+            total_score = sum(f.points for f in factors)
+        p1_pullback_ok = bool(
+            high_zone
+            and below_ema20
+            and not v_rebound_now
+            and active_selloff_momentum
+            and (drawdown_72h_pct is None or drawdown_72h_pct <= -10.0)
+        )
+
+        dampened_from_p0 = False
+        note_zh = ""
+
+        # Anti-V-rebound guard: suppress lagged P0/P1 when current 4H candle is surging >= +5%
+        # (never suppress when external spot is actively detaching >= 8% below a pumped perp!)
+        if v_rebound_now and not cx_nuclear_dump and not cx_critical_dump:
+            tier = "P2"
+            note_zh = f"当根4H暴力反包({bar4h_chg:+.1f}%)，拦截滞后洗盘警报"
+        elif cx_nuclear_dump:
             tier = "P0"
-        elif high_zone and has_pullback and resonance_dims == 3:
+        elif flash_crash_break:
+            tier = "P0"
+        elif high_zone and has_pullback and resonance_dims == 3 and active_selloff_momentum:
             tier = "P0"
         elif high_zone and cx_critical_dump and (dim_structure or dim_chips or has_severe_onchain):
             tier = "P0"
         elif cx_critical_dump:
             tier = "P1"
-        elif high_zone and resonance_dims >= 2:
+        elif blowoff_dump_p1:
             tier = "P1"
-        elif high_zone and dim_capital and (bar15m_solid or regime_4h == "bearish" or has_1m_oi_unwind):
+        elif p1_pullback_ok and resonance_dims >= 2:
+            tier = "P1"
+        elif p1_pullback_ok and dim_capital and (bar15m_solid or has_1m_oi_unwind):
             tier = "P1"
         else:
             tier = "P2"
@@ -459,13 +601,12 @@ class RiskScorer:
         )
 
         # Short-squeeze anti-premature-exit guard: if retail is overwhelmingly short (GLS < 0.70),
-        # no chip handoff has happened, and no critical external spot dump exists, cap at P1.
-        dampened_from_p0 = False
-        note_zh = ""
+        # no chip handoff has happened, and no critical external spot dump / flash-crash exists, cap at P1.
         if (
             tier == "P0"
             and not cx_nuclear_dump
             and not cx_critical_dump
+            and not flash_crash_break
             and not dim_chips
             and gls_now is not None
             and gls_now < 0.70

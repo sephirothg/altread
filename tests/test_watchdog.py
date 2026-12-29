@@ -270,30 +270,39 @@ class TestWatchdog(unittest.TestCase):
                 )
                 self.assertEqual(other_wd.run(), wd.EXIT_OK)
             finally:
-                child_pid = None
+                pids_to_kill: set[int] = set()
                 if lock_a.exists():
                     try:
-                        child_pid = json.loads(lock_a.read_text(encoding="utf-8")).get("child_pid")
+                        cpid = json.loads(lock_a.read_text(encoding="utf-8")).get("child_pid")
+                        if isinstance(cpid, int) and cpid > 0:
+                            pids_to_kill.add(cpid)
                     except (OSError, json.JSONDecodeError):
                         pass
+                for inst in wd.scan_running_same_dir_instances(dir_a, target_a):
+                    if inst.pid > 0 and inst.pid != os.getpid():
+                        pids_to_kill.add(inst.pid)
                 proc_wd.terminate()
                 try:
                     proc_wd.wait(timeout=5.0)
                 except subprocess.TimeoutExpired:
                     proc_wd.kill()
-                if isinstance(child_pid, int) and child_pid > 0 and wd.is_pid_alive(child_pid):
-                    subprocess.run(
-                        ["taskkill", "/PID", str(child_pid), "/F"],
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                        check=False,
-                    )
-                    # Wait briefly for Windows to release CWD handle before rmtree.
-                    deadline_kill = time.monotonic() + 3.0
-                    while wd.is_pid_alive(child_pid) and time.monotonic() < deadline_kill:
-                        time.sleep(0.05)
-                # Ensure any child spawned right before terminate also releases CWD handle
-                time.sleep(0.15)
+                    proc_wd.wait(timeout=5.0)
+                # Re-scan once after watchdog exits in case child spawned right before terminate
+                for inst in wd.scan_running_same_dir_instances(dir_a, target_a):
+                    if inst.pid > 0 and inst.pid != os.getpid():
+                        pids_to_kill.add(inst.pid)
+                for pid in list(pids_to_kill):
+                    if wd.is_pid_alive(pid):
+                        subprocess.run(
+                            ["taskkill", "/PID", str(pid), "/T", "/F"],
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            check=False,
+                        )
+                deadline_kill = time.monotonic() + 5.0
+                while any(wd.is_pid_alive(pid) for pid in pids_to_kill) and time.monotonic() < deadline_kill:
+                    time.sleep(0.05)
+                time.sleep(0.2)
 
     def test_stale_zombie_lockfile_is_detected_and_cleaned(self) -> None:
         """Stale lockfiles from dead or PID-recycled processes are automatically cleared."""

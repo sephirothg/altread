@@ -37,12 +37,13 @@ class AnomalyDetector:
         self.launch_scorer = launch_scorer or LaunchScorer()
         self._history: dict[str, deque[MarketSnapshot]] = {}
         # Tracks last emitted P0 and P1 event-merge state per symbol so an active wave
-        # does not oscillate P0<->P1 and re-broadcast every 10-15 minutes.
+        # does not oscillate P0<->P1 and re-broadcast repeatedly.
         # symbol -> (score, resonance_dims, hard_exit, ref_price, timestamp_sec)
         self._last_p0_state: dict[str, tuple[int, int, bool, float, float]] = {}
         self._last_p1_state: dict[str, tuple[int, int, float, float]] = {}
-        # Tracks last emitted launch stage per symbol: symbol -> (stage, score, timestamp_sec)
-        self._last_launch_state: dict[str, tuple[str, int, float]] = {}
+        # Tracks last emitted launch wave per symbol:
+        # symbol -> (stage, score, timestamp_sec, ref_price, retested_ema20)
+        self._last_launch_state: dict[str, tuple[str, int, float, float, bool]] = {}
 
     @property
     def rules(self) -> tuple[AnomalyRule, ...]:
@@ -89,20 +90,29 @@ class AnomalyDetector:
 
         if risk.tier == "P0":
             prev_p0 = self._last_p0_state.get(coin.symbol)
-            # Event-level 4h merge window: re-fire inside 4h ONLY on fresh hard_exit escalation
-            # or an additional -20% price breakdown step from the last P0 alert price.
+            # Event-level 12h merge window:
+            # - Inside 12h: re-fire ONLY on fresh hard_exit escalation or -20% price step
+            # - After 12h: on the same bearish wave without recovery, require a fresh lower leg (-10%)
+            #   or >= 48h elapsed so flat sideways chop does not re-fire P0 every 12h.
             price_step_break = bool(
                 prev_p0 is not None
                 and prev_p0[3] > 0
                 and snapshot.price > 0
                 and snapshot.price <= prev_p0[3] * 0.80
             )
+            fresh_lower_leg = bool(
+                prev_p0 is not None
+                and prev_p0[3] > 0
+                and snapshot.price > 0
+                and snapshot.price <= prev_p0[3] * 0.90
+            )
             fresh_hard_escalation = bool(prev_p0 is not None and is_hard_exit and not prev_p0[2])
+            elapsed_p0 = (now_s - prev_p0[4]) if prev_p0 is not None else 1e9
             is_fresh_p0 = (
                 prev_p0 is None
-                or (now_s - prev_p0[4]) >= 4 * 3600.0
                 or price_step_break
                 or fresh_hard_escalation
+                or (elapsed_p0 >= 12 * 3600.0 and (fresh_lower_leg or elapsed_p0 >= 48 * 3600.0))
             )
             if is_fresh_p0:
                 self._last_p0_state[coin.symbol] = (
@@ -127,7 +137,7 @@ class AnomalyDetector:
         elif risk.tier == "P1":
             # Do NOT clear _last_p0_state on P0->P1 oscillation; prevents rapid P0/P1 ping-pong spam!
             prev_p0 = self._last_p0_state.get(coin.symbol)
-            suppressed_by_recent_p0 = prev_p0 is not None and (now_s - prev_p0[4]) < 4 * 3600.0
+            suppressed_by_recent_p0 = prev_p0 is not None and (now_s - prev_p0[4]) < 12 * 3600.0
             prev_p1 = self._last_p1_state.get(coin.symbol)
             p1_price_step = bool(
                 prev_p1 is not None
@@ -135,13 +145,20 @@ class AnomalyDetector:
                 and snapshot.price > 0
                 and snapshot.price <= prev_p1[2] * 0.85
             )
+            p1_lower_leg = bool(
+                prev_p1 is not None
+                and prev_p1[2] > 0
+                and snapshot.price > 0
+                and snapshot.price <= prev_p1[2] * 0.92
+            )
+            elapsed_p1 = (now_s - prev_p1[3]) if prev_p1 is not None else 1e9
             is_fresh_p1 = (
                 not suppressed_by_recent_p0
                 and (
                     prev_p1 is None
-                    or (now_s - prev_p1[3]) >= 2 * 3600.0
                     or risk.resonance_dims > prev_p1[1]
                     or p1_price_step
+                    or (elapsed_p1 >= 12 * 3600.0 and (p1_lower_leg or elapsed_p1 >= 48 * 3600.0))
                 )
             )
             if is_fresh_p1:
@@ -164,12 +181,12 @@ class AnomalyDetector:
                     )
                 )
         else:
-            # Clear P0/P1 dedup state once risk cools back to P2 and structure recovers (or >= 4h/2h elapsed)
+            # Clear P0/P1 dedup state only once structure recovers to bullish OR 48h wave window elapses
             prev_p0 = self._last_p0_state.get(coin.symbol)
-            if prev_p0 is not None and (regime_4h == "bullish" or (now_s - prev_p0[4]) >= 4 * 3600.0):
+            if prev_p0 is not None and (regime_4h == "bullish" or (now_s - prev_p0[4]) >= 48 * 3600.0):
                 self._last_p0_state.pop(coin.symbol, None)
             prev_p1 = self._last_p1_state.get(coin.symbol)
-            if prev_p1 is not None and (regime_4h == "bullish" or (now_s - prev_p1[3]) >= 2 * 3600.0):
+            if prev_p1 is not None and (regime_4h == "bullish" or (now_s - prev_p1[3]) >= 48 * 3600.0):
                 self._last_p1_state.pop(coin.symbol, None)
 
         snapshot.extra_signals["risk_assessment"] = risk_dict
@@ -183,20 +200,50 @@ class AnomalyDetector:
         launch_dict = launch.to_dict()
         snapshot.extra_signals["launch_assessment"] = launch_dict
 
-        now_s = snapshot.timestamp.timestamp()
-        stage_rank = {"NONE": 0, "BASE_WATCH": 0, "PRE_LIFTOFF": 1, "IGNITION": 2}
+        # Track whether price has pulled back to 4H EMA20 since last Launch wave alert
+        prev_l = self._last_launch_state.get(coin.symbol)
+        ema20_4h = (
+            float(ms_sig["ema20_4h"])
+            if isinstance(ms_sig, dict) and ms_sig.get("ema20_4h") is not None
+            else None
+        )
+        bar4h_low = (
+            float(ms_sig["bar4h_low"])
+            if isinstance(ms_sig, dict) and ms_sig.get("bar4h_low") is not None
+            else None
+        )
+        if prev_l is not None:
+            retested = prev_l[4]
+            if not retested and ema20_4h is not None and ema20_4h > 0:
+                if (snapshot.price > 0 and snapshot.price <= ema20_4h * 1.01) or (
+                    bar4h_low is not None and bar4h_low > 0 and bar4h_low <= ema20_4h * 1.01
+                ):
+                    retested = True
+                    self._last_launch_state[coin.symbol] = (
+                        prev_l[0],
+                        prev_l[1],
+                        prev_l[2],
+                        prev_l[3],
+                        True,
+                    )
+                    prev_l = self._last_launch_state[coin.symbol]
+
+        # Same-wave 24h Launch cooldown: do NOT re-emit a chasing Launch alert inside 24h,
+        # and after 24h require either a pullback to EMA20 (retested=True) or >= 72h elapsed.
         if launch.should_alert and launch.stage in {"PRE_LIFTOFF", "IGNITION"}:
-            prev_l = self._last_launch_state.get(coin.symbol)
-            prev_rank = stage_rank.get(prev_l[0], 0) if prev_l else 0
-            curr_rank = stage_rank.get(launch.stage, 0)
+            elapsed_l = (now_s - prev_l[2]) if prev_l is not None else 1e9
             is_fresh_launch = (
                 prev_l is None
-                or curr_rank > prev_rank
-                or (now_s - prev_l[2]) >= 4 * 3600.0
-                or (launch.confidence_pct >= prev_l[1] + 15 and (now_s - prev_l[2]) >= 1800.0)
+                or (elapsed_l >= 24 * 3600.0 and (prev_l[4] or elapsed_l >= 72 * 3600.0))
             )
             if is_fresh_launch:
-                self._last_launch_state[coin.symbol] = (launch.stage, launch.confidence_pct, now_s)
+                self._last_launch_state[coin.symbol] = (
+                    launch.stage,
+                    launch.confidence_pct,
+                    now_s,
+                    snapshot.price,
+                    False,
+                )
                 if launch.stage == "IGNITION":
                     r_name, r_thr = "launch_ignition", float(self.launch_scorer.ignition_confidence)
                 else:
@@ -213,7 +260,7 @@ class AnomalyDetector:
                         metadata=launch_dict,
                     )
                 )
-        elif not launch.should_alert:
+        elif prev_l is not None and (now_s - prev_l[2]) >= 72 * 3600.0:
             self._last_launch_state.pop(coin.symbol, None)
 
         history.append(snapshot)

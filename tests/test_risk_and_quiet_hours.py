@@ -161,17 +161,71 @@ class TestRiskScorer(unittest.TestCase):
         self.assertEqual(r_wolf.tier, "P2")
         self.assertEqual(r_wolf.resonance_dims, 0)
 
-        # 2/3 independent dimensions in high zone (2x4H EMA20 break + GLS surge >= +20%) -> P1
+        # 2/3 independent dimensions in high zone with >= -10% pullback -> P1
         pivot = _snap(price=0.30, low_30d=0.10)
+        pivot.high_30d = 0.36  # -16.7% pullback from high
         pivot.extra_signals["microstructure"] = {
             "regime_4h": "bearish",
             "two_4h_below_ema20": True,
+            "high_72h": 0.36,
+            "bar4h_change_pct": -3.5,
             "ls_change_48h_pct": 38.0,
             "tls_change_48h_pct": -4.0,
         }
         r_pivot = scorer.evaluate(pivot, [prev], thresholds)
         self.assertEqual(r_pivot.tier, "P1")
         self.assertEqual(r_pivot.resonance_dims, 2)
+
+        # Sideways shallow pullback (< 10% off 72h high) stays P2 (kills sideways P1 false alarms!)
+        sideways = _snap(price=0.34, low_30d=0.10)
+        sideways.high_30d = 0.36
+        sideways.extra_signals["microstructure"] = {
+            "regime_4h": "bearish",
+            "two_4h_below_ema20": True,
+            "high_72h": 0.36,  # only -5.6% off 72h high
+            "bar4h_change_pct": -1.0,
+            "ls_change_48h_pct": 38.0,
+        }
+        self.assertEqual(scorer.evaluate(sideways, [prev], thresholds).tier, "P2")
+
+        # Anti-V-rebound guard: current 4H bar surging >= +5% suppresses lagged P0/P1!
+        rebound = _snap(price=0.28, low_30d=0.10)
+        rebound.extra_signals["microstructure"] = {
+            "regime_4h": "bearish",
+            "two_4h_below_ema20": True,
+            "high_72h": 0.40,
+            "bar4h_change_pct": 18.0,
+            "ls_change_48h_pct": 85.0,
+            "oi_change_48h_pct": -22.5,
+        }
+        self.assertEqual(scorer.evaluate(rebound, [prev], thresholds).tier, "P2")
+
+        # 72h high-zone memory + flash-crash fast-track: single -20% bar knocks price to 1.3x (<1.8x)
+        # while 72h high was 2.5x, with 24h native OI -18% -> immediately triggers P0!
+        flash = _snap(price=0.13, low_30d=0.10)
+        flash.extra_signals["microstructure"] = {
+            "regime_4h": "bearish",
+            "ema20_4h": 0.18,
+            "high_72h": 0.25,  # 2.5x >= 1.8x preserved in 72h memory!
+            "bar4h_change_pct": -22.0,
+            "oi_change_24h_pct": -18.0,
+        }
+        r_flash = scorer.evaluate(flash, [prev], thresholds)
+        self.assertEqual(r_flash.tier, "P0")
+        self.assertIn("struct_flash_crash_break", {f.code for f in r_flash.factors})
+
+        # Dim2 12h stagger + heavy-unwind TLS relaxation (CATI 12-25 regression) -> P0!
+        cati_crash = _snap(price=0.045, low_30d=0.020)
+        cati_crash.extra_signals["microstructure"] = {
+            "regime_4h": "bearish",
+            "two_4h_below_ema20": True,
+            "high_72h": 0.064,
+            "bar4h_change_pct": -3.2,
+            "oi_change_48h_pct": -24.0,
+            "max_ls_surge_12h_pct": 28.0,
+            "tls_change_48h_pct": 26.0,  # would previously fail TLS gate without heavy-unwind relaxation
+        }
+        self.assertEqual(scorer.evaluate(cati_crash, [prev], thresholds).tier, "P0")
 
         # 3/3 independent dimensions -> P0 (Structure + Chip handoff + 48h native OI unwind)
         crash = _snap(price=0.28, low_30d=0.10)

@@ -84,6 +84,7 @@ class Regime4hMetrics:
     washout_low_72h: float | None = None
     prior_24h_high: float | None = None
     high_3d: float | None = None
+    high_72h: float | None = None
     high_7d: float | None = None
     low_7d: float | None = None
     bar4h_open: float | None = None
@@ -124,6 +125,8 @@ class Stealth12hMetrics:
     ls_change_12h_pct: float | None = None
     ls_change_24h_pct: float | None = None
     ls_change_48h_pct: float | None = None
+    max_ls_surge_12h_pct: float | None = None
+    gls_crossed_1_recent_12h: bool = False
     gls_now: float | None = None
     gls_prev_24h: float | None = None
     tls_change_24h_pct: float | None = None
@@ -299,6 +302,7 @@ class LiveMicrostructureClient(MicrostructureDataClient):
             washout_low_72h: float | None = None
             prior_24h_high: float | None = None
             high_3d: float | None = None
+            high_72h: float | None = None
             high_7d: float | None = None
             low_7d: float | None = None
             b_o = b_h = b_l = b_c = b_qv = avg_v = avg_v7d = b_chg = b_vmult = b_vmult7d = v24_vs_7d = None
@@ -344,11 +348,13 @@ class LiveMicrostructureClient(MicrostructureDataClient):
                 lows18 = [float(k[3]) for k in prior18 if float(k[3]) > 0]
                 highs6 = [float(k[2]) for k in prior6 if float(k[2]) > 0]
                 highs18 = [float(k[2]) for k in prior18 if float(k[2]) > 0]
+                highs18_incl = [float(k[2]) for k in valid_bars[-18:] if float(k[2]) > 0]
                 highs42 = [float(k[2]) for k in prior42 if float(k[2]) > 0]
                 lows42 = [float(k[3]) for k in prior42 if float(k[3]) > 0]
                 washout_low_72h = min(lows18) if lows18 else None
                 prior_24h_high = max(highs6) if highs6 else None
                 high_3d = max(highs18) if highs18 else None
+                high_72h = max(highs18_incl) if highs18_incl else high_3d
                 high_7d = max(highs42) if highs42 else None
                 low_7d = min(lows42) if lows42 else None
                 broke_3d = bool(high_3d and b_c > high_3d)
@@ -364,6 +370,7 @@ class LiveMicrostructureClient(MicrostructureDataClient):
                 washout_low_72h=washout_low_72h,
                 prior_24h_high=prior_24h_high,
                 high_3d=high_3d,
+                high_72h=high_72h,
                 high_7d=high_7d,
                 low_7d=low_7d,
                 bar4h_open=b_o,
@@ -463,7 +470,7 @@ class LiveMicrostructureClient(MicrostructureDataClient):
             f_ls = self._pool.submit(
                 self._get_json,
                 "/futures/data/globalLongShortAccountRatio",
-                {"symbol": binance_symbol, "period": "1h", "limit": 50},
+                {"symbol": binance_symbol, "period": "1h", "limit": 64},
             )
             f_tls = self._pool.submit(
                 self._get_json,
@@ -538,35 +545,47 @@ class LiveMicrostructureClient(MicrostructureDataClient):
                 if oi_48h_start > 0:
                     oi_chg_48h = round((oi_end / oi_48h_start - 1.0) * 100.0, 2)
 
-            # 1h Global L/S shift (4h / 12h / 24h / 48h) for chip handoff & squeeze fuel
+            # 1h Global L/S shift (4h / 12h / 24h / 48h + trailing 12h stagger peak)
             ls_chg_4h: float | None = None
             ls_chg_12h: float | None = None
             ls_chg_24h: float | None = None
             ls_chg_48h: float | None = None
+            max_ls_surge_12h: float | None = None
+            gls_crossed_1_12h = False
             gls_now: float | None = None
             gls_prev_24h: float | None = None
             try:
                 ls_hist = f_ls.result()
                 if isinstance(ls_hist, list) and len(ls_hist) >= 5:
-                    ls_now_v = float(ls_hist[-1].get("longShortRatio") or 0.0)
+                    ls_vals = [float(r.get("longShortRatio") or 0.0) for r in ls_hist]
+                    ls_now_v = ls_vals[-1]
                     if ls_now_v > 0:
                         gls_now = round(ls_now_v, 4)
-                        ls_4h = float(ls_hist[-5].get("longShortRatio") or 0.0)
-                        if ls_4h > 0:
-                            ls_chg_4h = round((ls_now_v / ls_4h - 1.0) * 100.0, 2)
-                        if len(ls_hist) >= 12:
-                            ls_12h = float(ls_hist[-12].get("longShortRatio") or 0.0)
-                            if ls_12h > 0:
-                                ls_chg_12h = round((ls_now_v / ls_12h - 1.0) * 100.0, 2)
-                        if len(ls_hist) >= 24:
-                            ls_24h = float(ls_hist[-24].get("longShortRatio") or 0.0)
-                            if ls_24h > 0:
-                                gls_prev_24h = round(ls_24h, 4)
-                                ls_chg_24h = round((ls_now_v / ls_24h - 1.0) * 100.0, 2)
-                        if len(ls_hist) >= 48:
-                            ls_48h = float(ls_hist[-48].get("longShortRatio") or 0.0)
-                            if ls_48h > 0:
-                                ls_chg_48h = round((ls_now_v / ls_48h - 1.0) * 100.0, 2)
+                        if ls_vals[-5] > 0:
+                            ls_chg_4h = round((ls_now_v / ls_vals[-5] - 1.0) * 100.0, 2)
+                        if len(ls_vals) >= 12 and ls_vals[-12] > 0:
+                            ls_chg_12h = round((ls_now_v / ls_vals[-12] - 1.0) * 100.0, 2)
+                        if len(ls_vals) >= 24 and ls_vals[-24] > 0:
+                            gls_prev_24h = round(ls_vals[-24], 4)
+                            ls_chg_24h = round((ls_now_v / ls_vals[-24] - 1.0) * 100.0, 2)
+                        if len(ls_vals) >= 48 and ls_vals[-48] > 0:
+                            ls_chg_48h = round((ls_now_v / ls_vals[-48] - 1.0) * 100.0, 2)
+                        # Trailing 12h (3x 4H bars) stagger peak for Dim 2 chip handoff
+                        stagger_surges: list[float] = []
+                        n_ls = len(ls_vals)
+                        for back in (0, 4, 8, 12):
+                            end_i = n_ls - 1 - back
+                            if end_i < 0 or ls_vals[end_i] <= 0:
+                                continue
+                            cur_g = ls_vals[end_i]
+                            for win in (23, 47):
+                                ref_i = end_i - win
+                                if ref_i >= 0 and ls_vals[ref_i] > 0:
+                                    stagger_surges.append((cur_g / ls_vals[ref_i] - 1.0) * 100.0)
+                                    if win == 23 and ls_vals[ref_i] < 1.0 <= cur_g:
+                                        gls_crossed_1_12h = True
+                        if stagger_surges:
+                            max_ls_surge_12h = round(max(stagger_surges), 2)
             except Exception:
                 pass
 
@@ -602,6 +621,8 @@ class LiveMicrostructureClient(MicrostructureDataClient):
                 ls_change_12h_pct=ls_chg_12h,
                 ls_change_24h_pct=ls_chg_24h,
                 ls_change_48h_pct=ls_chg_48h,
+                max_ls_surge_12h_pct=max_ls_surge_12h,
+                gls_crossed_1_recent_12h=gls_crossed_1_12h,
                 gls_now=gls_now,
                 gls_prev_24h=gls_prev_24h,
                 tls_change_24h_pct=tls_chg_24h,
@@ -699,6 +720,7 @@ class MicrostructureSignalProvider(SignalProvider):
                     "washout_low_72h": regime_4h.washout_low_72h,
                     "prior_24h_high": regime_4h.prior_24h_high,
                     "high_3d": regime_4h.high_3d,
+                    "high_72h": regime_4h.high_72h,
                     "high_7d": regime_4h.high_7d,
                     "low_7d": regime_4h.low_7d,
                     "bar4h_open": regime_4h.bar4h_open,
@@ -747,6 +769,8 @@ class MicrostructureSignalProvider(SignalProvider):
                     "ls_change_12h_pct": stealth.ls_change_12h_pct,
                     "ls_change_24h_pct": stealth.ls_change_24h_pct,
                     "ls_change_48h_pct": stealth.ls_change_48h_pct,
+                    "max_ls_surge_12h_pct": stealth.max_ls_surge_12h_pct,
+                    "gls_crossed_1_recent_12h": stealth.gls_crossed_1_recent_12h,
                     "gls_now": stealth.gls_now,
                     "gls_prev_24h": stealth.gls_prev_24h,
                     "tls_change_24h_pct": stealth.tls_change_24h_pct,

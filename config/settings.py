@@ -105,8 +105,8 @@ class Layer2Config:
 class Layer3Config:
     enabled: bool = True
     cooldown_minutes: int = 30
-    p1_cooldown_minutes: int = 120
-    p0_cooldown_minutes: int = 240
+    p1_cooldown_minutes: int = 720
+    p0_cooldown_minutes: int = 720
     p0_price_step_breakthrough_pct: float = 20.0
     p0_bypass_layer2: bool = True
     quiet_hours_enabled: bool = True
@@ -229,8 +229,8 @@ def load_config(env_path: str | Path = ".env") -> AppConfig:
         layer3=Layer3Config(
             enabled=get_bool("LAYER3_ENABLED", True),
             cooldown_minutes=get_int("ALERT_COOLDOWN_MINUTES", 30),
-            p1_cooldown_minutes=get_int("P1_COOLDOWN_MINUTES", 120),
-            p0_cooldown_minutes=get_int("P0_COOLDOWN_MINUTES", 240),
+            p1_cooldown_minutes=get_int("P1_COOLDOWN_MINUTES", 720),
+            p0_cooldown_minutes=get_int("P0_COOLDOWN_MINUTES", 720),
             p0_price_step_breakthrough_pct=get_float("P0_PRICE_STEP_BREAKTHROUGH_PCT", 20.0),
             p0_bypass_layer2=get_bool("P0_BYPASS_LAYER2", True),
             quiet_hours_enabled=get_bool("QUIET_HOURS_ENABLED", True),

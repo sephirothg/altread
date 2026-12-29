@@ -1243,7 +1243,7 @@ class Layer3AlertManager:
         ema20 = ms.get("ema20_4h")
         if tier == "P0":
             inv_s = f"收回 ${float(ema20):.6g}（4H EMA20）上方则解除" if ema20 else "收回 4H 均线上方前维持避险"
-            line6 = f"⛔ 失效线：{inv_s}｜同波段 4h 内不重复刷屏"
+            line6 = f"⛔ 失效线：{inv_s}｜同波段 12h 内不重复刷屏"
         elif is_launch:
             ep = launch.get("entry_plan") if isinstance(launch, dict) and isinstance(launch.get("entry_plan"), dict) else {}
             z_lo, z_hi = ep.get("buy_zone_low"), ep.get("buy_zone_high")
@@ -1261,7 +1261,7 @@ class Layer3AlertManager:
             ]
             def_px = max(def_candidates) if def_candidates else None
             def_s = f"跌破 ${def_px:.6g} 且散户继续追多则升级 P0" if def_px else "补齐第3维共振则升级 P0"
-            line6 = f"🛡️ 防守线：{def_s}｜同波段 2h 内合并提醒"
+            line6 = f"🛡️ 防守线：{def_s}｜同波段 12h 内合并提醒"
         else:
             wps = self.build_plain_watch_points(snap, risk=risk, anomalies=event.anomalies)
             wp_short = wps[0][:46].rstrip("。") if wps else "关注量价与持仓持续性"

@@ -119,8 +119,8 @@ class TestLaunchScorerAndOptimizations(unittest.TestCase):
                 "bar4h_close": 0.0387,
                 "bar4h_change_pct": 8.2,
                 "bar4h_vol_mult_7d": 3.6,
-                "oi_change_4h_pct": 3.5,
-                "oi_change_12h_pct": 4.0,
+                "oi_change_4h_pct": 5.5,
+                "oi_change_12h_pct": 9.2,
                 "ls_change_4h_pct": -0.3,
                 "washout_low_72h": 0.03388,
             },
@@ -286,6 +286,38 @@ class TestLaunchScorerAndOptimizations(unittest.TestCase):
             ts=NOW + timedelta(minutes=5),
         )
         self.assertIsNone(det.evaluate(coin, s2))
+
+        # 25h later WITHOUT pulling back to 4H EMA20 -> still deduplicated (no top chasing!)
+        ms_chase = dict(s1.extra_signals["microstructure"])
+        ms_chase["ema20_4h"] = 0.058
+        ms_chase["bar4h_low"] = 0.066
+        s3 = _snap(
+            "SKYAI",
+            price=0.072,
+            long_short_ratio=0.91,
+            top_trader_ls=1.35,
+            ms=ms_chase,
+            ts=NOW + timedelta(hours=25),
+        )
+        self.assertIsNone(det.evaluate(coin, s3))
+
+        # Pullback touching EMA20 followed by fresh wakeup after 24h -> allowed!
+        ms_retest = dict(ms_chase)
+        ms_retest["bar4h_change_pct"] = -2.0
+        ms_retest["bar4h_vol_mult_7d"] = 1.0
+        ms_retest["bar4h_low"] = 0.0575
+        det.evaluate(coin, _snap("SKYAI", price=0.0582, ms=ms_retest, ts=NOW + timedelta(hours=26)))
+        s4 = _snap(
+            "SKYAI",
+            price=0.066,
+            long_short_ratio=0.91,
+            top_trader_ls=1.35,
+            whale_short_avg=0.061,
+            whale_short_qty=10_000_000.0,
+            ms=dict(s1.extra_signals["microstructure"]),
+            ts=NOW + timedelta(hours=30),
+        )
+        self.assertIsNotNone(det.evaluate(coin, s4))
 
         html_doc, _ = build_alert_card_html("SKYAI", s1, anomalies=ev1.anomalies)
         self.assertIn("无杠杆现货买点区间", html_doc)
@@ -580,8 +612,29 @@ class TestLaunchScorerAndOptimizations(unittest.TestCase):
         self.assertFalse(sc_watch.should_alert)
         self.assertEqual(sc_watch.stage, "BASE_WATCH")
 
-        # 3) Overextended >= 1.65x above 7d low applies penalty
-        ext = scorer.evaluate(
+        # 3) Overextended 1.40x..1.64x above 7d low applies -20% penalty; >= 1.65x forbids push!
+        ext_mid = scorer.evaluate(
+            _snap(
+                "CATI",
+                price=0.058,
+                long_short_ratio=1.10,
+                top_trader_ls=1.40,
+                ms={
+                    "regime_4h": "bullish",
+                    "ema_ribbon_gap_pct": 3.0,
+                    "broke_7d_high": True,
+                    "low_7d": 0.036,
+                    "bar4h_open": 0.053,  # 1.47x off 7d low -> -20% penalty
+                    "bar4h_close": 0.058,
+                    "bar4h_change_pct": 9.4,
+                    "bar4h_vol_mult_7d": 3.0,
+                    "oi_change_12h_pct": 10.0,
+                },
+            )
+        )
+        self.assertIn("extended_above_7d_low", {f.code for f in ext_mid.factors})
+
+        ext_high = scorer.evaluate(
             _snap(
                 "CATI",
                 price=0.068,
@@ -592,15 +645,89 @@ class TestLaunchScorerAndOptimizations(unittest.TestCase):
                     "ema_ribbon_gap_pct": 3.0,
                     "broke_7d_high": True,
                     "low_7d": 0.036,
-                    "bar4h_open": 0.062,  # 1.72x off 7d low
+                    "bar4h_open": 0.062,  # 1.72x >= 1.65x -> overextended_watch, no push
                     "bar4h_close": 0.068,
                     "bar4h_change_pct": 9.6,
                     "bar4h_vol_mult_7d": 3.0,
-                    "oi_change_12h_pct": 8.0,
+                    "oi_change_12h_pct": 10.0,
                 },
             )
         )
-        self.assertIn("extended_above_7d_low", {f.code for f in ext.factors})
+        self.assertTrue(ext_high.overextended_watch)
+        self.assertFalse(ext_high.should_alert)
+
+        # 4) Extreme single-bar spike >= +22% (NOT +97.4% regression) NEVER fires IGNITION even with huge OI!
+        not_top = scorer.evaluate(
+            _snap(
+                "NOT",
+                price=0.0004433,
+                long_short_ratio=0.97,
+                top_trader_ls=1.40,
+                ms={
+                    "regime_4h": "bullish",
+                    "broke_7d_high": True,
+                    "low_7d": 0.000215,
+                    "bar4h_open": 0.0002246,
+                    "bar4h_close": 0.0004433,
+                    "bar4h_change_pct": 97.4,
+                    "bar4h_vol_mult_7d": 330.0,
+                    "oi_change_4h_pct": 354.0,
+                    "oi_change_12h_pct": 347.0,
+                    "ls_change_4h_pct": -55.0,
+                },
+            )
+        )
+        self.assertFalse(not_top.should_alert)
+        self.assertTrue(not_top.overextended_watch)
+
+        # 5) Low-OI breakout (oi_4h < 5% and oi_12h < 8%) blocked from PRE_LIFTOFF push
+        no_oi = scorer.evaluate(
+            _snap(
+                "ZEST",
+                price=0.11,
+                long_short_ratio=1.05,
+                top_trader_ls=1.45,
+                ms={
+                    "regime_4h": "bullish",
+                    "ema_ribbon_gap_pct": 2.0,
+                    "broke_7d_high": True,
+                    "low_7d": 0.095,
+                    "bar4h_open": 0.102,
+                    "bar4h_close": 0.11,
+                    "bar4h_change_pct": 7.8,
+                    "bar4h_vol_mult_7d": 4.0,
+                    "oi_change_4h_pct": 1.2,
+                    "oi_change_12h_pct": 2.5,
+                    "ls_change_4h_pct": -8.0,
+                },
+            )
+        )
+        self.assertFalse(no_oi.should_alert)
+
+        # 6) Structurally high-GLS coin with falling GLS + strong native OI is NOT auto-vetoed
+        high_gls_ok = scorer.evaluate(
+            _snap(
+                "DEMO",
+                price=0.036,
+                long_short_ratio=2.05,
+                top_trader_ls=1.35,
+                ms={
+                    "regime_4h": "bullish",
+                    "ema_ribbon_gap_pct": 2.5,
+                    "broke_7d_high": True,
+                    "low_7d": 0.029,
+                    "bar4h_open": 0.032,
+                    "bar4h_close": 0.036,
+                    "bar4h_change_pct": 12.5,
+                    "bar4h_vol_mult_7d": 5.0,
+                    "oi_change_4h_pct": 9.0,
+                    "oi_change_12h_pct": 16.0,
+                    "ls_change_4h_pct": -8.0,
+                },
+            )
+        )
+        self.assertFalse(high_gls_ok.fake_breakout_trap)
+        self.assertTrue(high_gls_ok.should_alert)
 
 
 if __name__ == "__main__":
