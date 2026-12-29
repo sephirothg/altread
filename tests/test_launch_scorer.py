@@ -529,6 +529,79 @@ class TestLaunchScorerAndOptimizations(unittest.TestCase):
         self.assertIn("whale_short", _detect_highlights([sc_hit], snap, {}))
         self.assertIn("short_cost", _detect_trigger_rows([sc_hit], {}))
 
+    def test_single_bar_parabolic_trap_veto_and_short_covering_watch(self) -> None:
+        scorer = LaunchScorer()
+        # 1) Single-bar parabolic top >+20% with stagnant native OI (<+3%) -> hard trap veto
+        star_top = scorer.evaluate(
+            _snap(
+                "STAR",
+                price=0.045,
+                long_short_ratio=1.20,
+                top_trader_ls=1.40,
+                ms={
+                    "regime_4h": "bullish",
+                    "bar4h_open": 0.032,
+                    "bar4h_close": 0.045,
+                    "bar4h_change_pct": 39.2,
+                    "bar4h_vol_mult_7d": 5.5,
+                    "oi_change_4h_pct": 1.5,
+                    "oi_change_12h_pct": 1.8,
+                },
+            )
+        )
+        self.assertTrue(star_top.fake_breakout_trap)
+        self.assertFalse(star_top.should_alert)
+        self.assertIn("一柱顶", star_top.stage_label_zh)
+
+        # 2) Short-covering breakout (volume+structure awake, native OI contracting < 0%)
+        # -> gentle watch status (short_covering_watch=True), NOT pushed as strong chase buy!
+        sc_watch = scorer.evaluate(
+            _snap(
+                "SKYAI",
+                price=0.055,
+                long_short_ratio=0.85,
+                top_trader_ls=1.35,
+                ms={
+                    "regime_4h": "bullish",
+                    "ema_ribbon_gap_pct": 3.0,
+                    "broke_7d_high": True,
+                    "low_7d": 0.042,
+                    "bar4h_open": 0.047,
+                    "bar4h_close": 0.055,
+                    "bar4h_change_pct": 17.0,
+                    "bar4h_vol_mult_7d": 4.2,
+                    "oi_change_4h_pct": -6.0,
+                    "oi_change_12h_pct": -14.0,
+                    "ls_change_4h_pct": -10.0,
+                },
+            )
+        )
+        self.assertTrue(sc_watch.short_covering_watch)
+        self.assertFalse(sc_watch.should_alert)
+        self.assertEqual(sc_watch.stage, "BASE_WATCH")
+
+        # 3) Overextended >= 1.65x above 7d low applies penalty
+        ext = scorer.evaluate(
+            _snap(
+                "CATI",
+                price=0.068,
+                long_short_ratio=1.10,
+                top_trader_ls=1.40,
+                ms={
+                    "regime_4h": "bullish",
+                    "ema_ribbon_gap_pct": 3.0,
+                    "broke_7d_high": True,
+                    "low_7d": 0.036,
+                    "bar4h_open": 0.062,  # 1.72x off 7d low
+                    "bar4h_close": 0.068,
+                    "bar4h_change_pct": 9.6,
+                    "bar4h_vol_mult_7d": 3.0,
+                    "oi_change_12h_pct": 8.0,
+                },
+            )
+        )
+        self.assertIn("extended_above_7d_low", {f.code for f in ext.factors})
+
 
 if __name__ == "__main__":
     unittest.main()

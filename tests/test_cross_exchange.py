@@ -192,6 +192,39 @@ class CrossExchangeTests(unittest.TestCase):
                 f"Missing default CEX hot wallet entries for {prefix}",
             )
 
+    def test_shadow_signals_track_spot_vol_ratio_and_60m_sustained_discount_without_triggering_p0(self) -> None:
+        coin = CoinConfig(symbol="SKYAI", binance_symbol="SKYAIUSDT")
+        cfg = CrossExchangeConfig()
+        t0 = datetime(2026, 12, 28, 12, 0, tzinfo=timezone.utc)
+        # 10 baseline samples at 5m intervals with spot/perp vol ratio = 0.05 and +6% discount,
+        # then final sample jumps to spot/perp vol ratio = 0.20 (4x baseline) with 50m sustained >=5% discount
+        quotes_seq = [[SpotVenueQuote("Gate", 0.094, 5_000_000.0)] for _ in range(10)]
+        quotes_seq.append([SpotVenueQuote("Gate", 0.094, 20_000_000.0)])
+        client = _StubSpotClient(quotes_seq)
+        provider = CrossExchangeSignalProvider(cfg, client=client)
+
+        last_cx: dict = {}
+        for i in range(11):
+            snap = _snap(0.10, ts=t0 + timedelta(minutes=i * 5))
+            last_cx = provider.collect(coin, snap, [])
+
+        shadow = last_cx.get("shadow_signals") or {}
+        self.assertAlmostEqual(shadow["spot_to_perp_vol_ratio"], 0.20, places=3)
+        self.assertGreaterEqual(shadow["spot_to_perp_vol_mult"], 2.0)
+        self.assertTrue(shadow["spot_vol_surge_2x_shadow"])
+        self.assertGreaterEqual(shadow["discount_ge5_minutes_60m"], 45.0)
+        self.assertTrue(shadow["sustained_discount_45m_60m_shadow"])
+
+        # Shadow signals alone MUST NOT trigger P0 without independent 3D resonance!
+        s_only = _snap(0.10, low_30d=0.04, extra={"cross_exchange_spot": last_cx})
+        risk = RiskScorer().evaluate(s_only, [], Layer1Thresholds())
+        self.assertNotEqual(risk.tier, "P0")
+
+        # Audit compacting preserves shadow_signals in decisions.jsonl
+        compact = Layer3AlertManager._compact_extra_signals({"cross_exchange_spot": last_cx})
+        self.assertIn("shadow_signals", compact)
+        self.assertTrue(compact["shadow_signals"]["spot_vol_surge_2x_shadow"])
+
 
 if __name__ == "__main__":
     unittest.main()

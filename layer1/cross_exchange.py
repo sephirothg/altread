@@ -31,6 +31,7 @@ from collections import deque
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
+from statistics import median
 from typing import Any
 
 from config.settings import CrossExchangeConfig, Layer1Thresholds
@@ -513,6 +514,11 @@ class CrossExchangeSignalProvider(SignalProvider):
         self._now_fn = now_fn
         # symbol -> deque of (ts_sec, perp_price, ref_spot_price) over last ~75 min
         self._price_history: dict[str, deque[tuple[float, float, float]]] = {}
+        # Shadow 14-day observation buffers (never directly trigger P0):
+        # symbol -> deque of (ts_sec, spot_to_perp_vol_ratio) downsampled every 5m up to 7d
+        self._shadow_vol_ratios: dict[str, deque[tuple[float, float]]] = {}
+        # symbol -> deque of (ts_sec, effective_premium_pct) over last 65m
+        self._shadow_discount_hist: dict[str, deque[tuple[float, float]]] = {}
 
     @property
     def name(self) -> str:
@@ -545,10 +551,60 @@ class CrossExchangeSignalProvider(SignalProvider):
             critical_premium_pct=self.config.critical_premium_pct,
         )
 
+        # Shadow 14-day observation telemetry (logged only; does NOT alter status or trigger P0)
+        now_s = snapshot.timestamp.timestamp() if snapshot.timestamp else self._now_fn()
+        ext_vol = float(payload.get("external_spot_vol_24h_usd") or 0.0)
+        perp_vol = float(snapshot.quote_volume_24h or 0.0)
+        eff_prem_now = float(payload.get("effective_premium_pct") or 0.0)
+
+        vol_ratio: float | None = None
+        vol_baseline: float | None = None
+        vol_mult: float | None = None
+        if ext_vol > 0 and perp_vol > 0:
+            vol_ratio = round(ext_vol / perp_vol, 4)
+            vbuf = self._shadow_vol_ratios.setdefault(coin.symbol, deque(maxlen=2016))
+            if not vbuf or (now_s - vbuf[-1][0]) >= 300.0:
+                vbuf.append((now_s, vol_ratio))
+            cutoff_7d = now_s - 7 * 86400.0
+            while len(vbuf) > 2 and vbuf[0][0] < cutoff_7d:
+                vbuf.popleft()
+            if vbuf:
+                vol_baseline = round(float(median(item[1] for item in vbuf)), 4)
+                if vol_baseline > 0:
+                    vol_mult = round(vol_ratio / vol_baseline, 2)
+
+        # Rolling 60m count of minutes with effective_premium_pct >= 5.0%
+        dbuf = self._shadow_discount_hist.setdefault(coin.symbol, deque(maxlen=120))
+        dbuf.append((now_s, eff_prem_now))
+        cutoff_60m = now_s - 3600.0
+        while len(dbuf) > 2 and dbuf[0][0] < cutoff_60m - 300.0:
+            dbuf.popleft()
+        ge5_minutes = 0.0
+        in_win = [(ts, prem) for ts, prem in dbuf if ts >= cutoff_60m]
+        if len(in_win) == 1:
+            if in_win[0][1] >= 5.0:
+                ge5_minutes = 1.0
+        elif len(in_win) >= 2:
+            for idx in range(1, len(in_win)):
+                dt_min = max(0.0, min(10.0, (in_win[idx][0] - in_win[idx - 1][0]) / 60.0))
+                if in_win[idx][1] >= 5.0 and in_win[idx - 1][1] >= 5.0:
+                    ge5_minutes += dt_min
+                elif in_win[idx][1] >= 5.0:
+                    ge5_minutes += min(1.0, dt_min)
+        ge5_minutes = round(min(60.0, ge5_minutes), 1)
+
+        payload["shadow_signals"] = {
+            "spot_to_perp_vol_ratio": vol_ratio,
+            "spot_to_perp_vol_ratio_baseline": vol_baseline,
+            "spot_to_perp_vol_mult": vol_mult,
+            "spot_vol_surge_2x_shadow": bool(vol_mult is not None and vol_mult >= 2.0),
+            "discount_ge5_minutes_60m": ge5_minutes,
+            "sustained_discount_45m_60m_shadow": ge5_minutes >= 45.0,
+        }
+
         # Rolling 1h velocity divergence (external spot dropping while Binance perp holds up)
         ref_spot = payload.get("vwap_price")
         if ref_spot and float(ref_spot) > 0:
-            now_s = snapshot.timestamp.timestamp() if snapshot.timestamp else self._now_fn()
             buf = self._price_history.setdefault(coin.symbol, deque(maxlen=90))
             buf.append((now_s, snapshot.price, float(ref_spot)))
             cutoff_old = now_s - 4500.0

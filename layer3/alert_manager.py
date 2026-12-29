@@ -1349,7 +1349,7 @@ class Layer3AlertManager:
             }
         cx = extra_signals.get("cross_exchange_spot")
         if isinstance(cx, dict) and cx:
-            out["cross_exchange_spot"] = {
+            cx_compact: dict[str, Any] = {
                 "status": cx.get("status"),
                 "lead_venue": cx.get("lead_venue"),
                 "lead_price": cx.get("lead_price"),
@@ -1358,6 +1358,10 @@ class Layer3AlertManager:
                 "spot_chg_1h_pct": cx.get("spot_chg_1h_pct"),
                 "has_binance_spot": cx.get("has_binance_spot"),
             }
+            if isinstance(cx.get("shadow_signals"), dict) and cx["shadow_signals"]:
+                cx_compact["shadow_signals"] = dict(cx["shadow_signals"])
+                out["shadow_signals"] = dict(cx["shadow_signals"])
+            out["cross_exchange_spot"] = cx_compact
         cs = extra_signals.get("cycle_stage")
         if isinstance(cs, dict) and cs:
             out["cycle_stage"] = {

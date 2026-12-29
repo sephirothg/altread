@@ -87,6 +87,7 @@ class LaunchAssessment:
     veto_reason_zh: str = ""
     fake_breakout_trap: bool = False
     trap_reason_zh: str = ""
+    short_covering_watch: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -102,6 +103,7 @@ class LaunchAssessment:
             "veto_reason_zh": self.veto_reason_zh,
             "fake_breakout_trap": self.fake_breakout_trap,
             "trap_reason_zh": self.trap_reason_zh,
+            "short_covering_watch": self.short_covering_watch,
         }
 
 
@@ -349,8 +351,30 @@ class LaunchScorer:
         eff_vm = bar4h_vm7d if bar4h_vm7d is not None else bar4h_vm
 
         # ------------------------------------------------------------------
-        # 3) Crowded-Retail & Fake-Breakout Trap Guards (IDOL 12-15 & HMSTR)
+        # 3) Single-Bar Parabolic Dump Trap & Crowded-Retail Trap Guards
         # ------------------------------------------------------------------
+        # Hard veto for single 4H parabolic spike > +20% with stagnant native OI (< +3%)
+        # or crowded retail (GLS >= 1.8): blocks NOT/STAR/IDOL one-candle distribution tops.
+        parabolic_bar = bar4h_chg is not None and bar4h_chg > 20.0
+        native_oi_lagging = (
+            (oi_12h is not None and oi_12h < 3.0)
+            or (oi_12h is None and oi_4h is not None and oi_4h < 3.0)
+        )
+        retail_extreme = ls is not None and ls >= 1.80
+        if parabolic_bar and (native_oi_lagging or retail_extreme):
+            oi_ref = oi_12h if oi_12h is not None else (oi_4h or 0.0)
+            return LaunchAssessment(
+                stage="NONE",
+                stage_label_zh="一柱顶出货陷阱（严禁追高）",
+                confidence_pct=0,
+                score=0,
+                fake_breakout_trap=True,
+                trap_reason_zh=(
+                    f"单根4H暴涨 +{bar4h_chg:.1f}%（>20%透支），但币本位持仓仅变 {oi_ref:+.1f}% "
+                    f"或散户已拥挤（GLS {ls if ls is not None else 0.0:.2f}），典型借流动性派发陷阱"
+                ),
+            )
+
         price_spiked = (bar4h_chg is not None and bar4h_chg >= 8.0) or (
             px_12h is not None and px_12h >= 10.0
         )
@@ -650,14 +674,36 @@ class LaunchScorer:
             )
         bar4h_open_px = _sf(ms.get("bar4h_open"))
         pre_bar_px = bar4h_open_px if (bar4h_open_px and bar4h_open_px > 0) else snapshot.price
-        if low_7d and low_7d > 0 and (pre_bar_px / low_7d) >= 2.5:
-            conf -= 25
+        if low_7d and low_7d > 0:
+            low_7d_mult = pre_bar_px / low_7d
+            if low_7d_mult >= 2.5:
+                conf -= 30
+                factors.append(
+                    LaunchFactor(
+                        code="parabolic_extended",
+                        points=-30,
+                        label_zh="近7日已拉超2.5倍(-30%)",
+                        detail=f"起爆前较7日低点已涨{low_7d_mult:.1f}x，已过最佳埋伏期，切忌高位追多",
+                    )
+                )
+            elif low_7d_mult >= 1.65:
+                conf -= 20
+                factors.append(
+                    LaunchFactor(
+                        code="extended_above_7d_low",
+                        points=-20,
+                        label_zh=f"距7日低点已涨{low_7d_mult:.2f}x(-20%)",
+                        detail=f"起爆前已高于7日低点{low_7d_mult:.2f}x（>=1.65x非首枪区），谨防追高透支",
+                    )
+                )
+        if bar4h_chg is not None and bar4h_chg > 18.0 and not deep_bottom_reversal:
+            conf -= 15
             factors.append(
                 LaunchFactor(
-                    code="parabolic_extended",
-                    points=-25,
-                    label_zh="近7日已拉超2.5倍(-25%)",
-                    detail=f"起爆前较7日低点已涨{pre_bar_px / low_7d:.1f}x，已过最佳埋伏期，切忌高位追多",
+                    code="overextended_single_4h_bar",
+                    points=-15,
+                    label_zh=f"单4H涨幅超18%透支(-15%)",
+                    detail=f"单柱已涨+{bar4h_chg:.1f}%（超出+4%~+18%最优首枪区），仅等回踩不追尖",
                 )
             )
         if ls is not None and top_ls is not None and ls >= 1.60 and ls > top_ls * 1.15:
@@ -672,6 +718,30 @@ class LaunchScorer:
             )
 
         conf = max(0, min(100, conf))
+
+        # Short-covering breakout observation (Codex finding): volume+structure broke out
+        # while native OI contracted (<0%). Retain gentle watch status instead of pushing a
+        # high-conviction chase alert.
+        is_short_covering_only = bool(
+            (oi_12h is not None and oi_12h < 0.0)
+            and (oi_4h is None or oi_4h < 0.0)
+            and not has_oi_expansion
+        )
+        if is_short_covering_only:
+            watch_conf = min(conf, self.pre_liftoff_confidence - 5)
+            pos_factors = [f for f in factors if f.points > 0]
+            summary_zh = " + ".join(f"{f.label_zh}({f.detail})" for f in pos_factors)
+            return LaunchAssessment(
+                stage="BASE_WATCH",
+                stage_label_zh=f"放量突破·空头回补观察（置信度{watch_conf}%，OI回落暂不强推）",
+                confidence_pct=watch_conf,
+                score=watch_conf,
+                should_alert=False,
+                factors=factors,
+                summary_zh=summary_zh + f" ｜ 币本位OI回落({oi_12h:+.1f}%)，按空头回补温和观察",
+                entry_plan=self._build_spot_entry_plan("BASE_WATCH", snapshot, ms),
+                short_covering_watch=True,
+            )
 
         # ------------------------------------------------------------------
         # 6) Stage Classification (only >=70% triggers push alerts!)
