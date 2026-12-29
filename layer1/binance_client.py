@@ -281,16 +281,6 @@ class BinanceFuturesClient(MarketDataClient):
                 "top_trader_ls_ratio",
             ),
         )
-        f_tals = self._fetch_pool.submit(
-            self._cached_optional,
-            (symbol, "tals"),
-            120.0,
-            lambda: self._safe_optional(
-                "/futures/data/topLongShortAccountRatio",
-                {"symbol": symbol, "period": period, "limit": 1},
-                "top_trader_account_ls_ratio",
-            ),
-        )
         f_tkr = self._fetch_pool.submit(
             self._cached_optional,
             (symbol, "tkr"),
@@ -315,7 +305,6 @@ class BinanceFuturesClient(MarketDataClient):
         klines = f_klines.result()
         global_ls = f_gls.result()
         top_ls = f_tls.result()
-        top_acct_ls = f_tals.result()
         taker_ls = f_tkr.result()
         smart_money = f_sm.result()
         sm_net_1h = f_sm1h.result()
@@ -359,8 +348,6 @@ class BinanceFuturesClient(MarketDataClient):
                 top_pos_ts_ms = int(top_ls[-1]["timestamp"])
 
         top_acct_ratio: float | None = None
-        if isinstance(top_acct_ls, list) and top_acct_ls:
-            top_acct_ratio = self._to_float(top_acct_ls[-1].get("longShortRatio"))
 
         taker_buy_sell: float | None = None
         if isinstance(taker_ls, list) and taker_ls:

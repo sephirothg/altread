@@ -164,7 +164,7 @@ class TestTelegramIntegration(unittest.TestCase):
             reply_risk = bot.handle_message("555001", "/risk")
             assert reply_risk is not None
             self.assertIn("CATI", reply_risk)
-            self.assertIn("五维风险评分", reply_risk)
+            self.assertIn("七维风险评分", reply_risk)
 
             # /unsubscribe
             reply_unsub = bot.handle_message("555001", "/unsubscribe")

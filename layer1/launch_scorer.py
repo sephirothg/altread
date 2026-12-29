@@ -245,7 +245,7 @@ class LaunchScorer:
         """Compute 0-100% launch confidence, alert gate, and 1x-spot entry plan."""
         ms = snapshot.extra_signals.get("microstructure")
         ms = ms if isinstance(ms, dict) else {}
-        cx = snapshot.extra_signals.get("cross_exchange_spot") or snapshot.extra_signals.get("cross_exchange")
+        cx = snapshot.extra_signals.get("cross_exchange_spot")
         cx = cx if isinstance(cx, dict) else {}
         oc = snapshot.extra_signals.get("onchain_flow")
         oc = oc if isinstance(oc, dict) else {}
@@ -257,11 +257,7 @@ class LaunchScorer:
         # ------------------------------------------------------------------
         risk_tier = str(risk.get("tier") or "P2").upper()
         cx_valid = cx.get("status") not in ("unavailable",)
-        cx_prem = (
-            _sf(cx.get("effective_premium_pct"))
-            if cx.get("effective_premium_pct") is not None
-            else _sf(cx.get("max_spot_premium_pct"))
-        )
+        cx_prem = _sf(cx.get("effective_premium_pct"))
         cx_worst_prem = _sf(cx.get("worst_major_premium_pct"))
         cx_spot_1h = _sf(cx.get("spot_chg_1h_pct"))
         cx_div_1h = _sf(cx.get("spot_perp_1h_divergence_pct"))
@@ -270,7 +266,7 @@ class LaunchScorer:
             and cx_div_1h is not None
             and cx_spot_1h <= -6.0
             and cx_div_1h >= 5.0
-        ) or (_sf(cx.get("spot_velocity_dump_pct")) is not None and (_sf(cx.get("spot_velocity_dump_pct")) or 0.0) <= -4.0)
+        )
         oc_r1_usd = _sf(oc.get("realized_1h_usd")) or _sf(oc.get("cex_inflow_usd")) or 0.0
         oc_r1_pct = _sf(oc.get("realized_1h_pct")) or _sf(oc.get("cex_inflow_pct")) or 0.0
 

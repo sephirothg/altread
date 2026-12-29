@@ -464,7 +464,6 @@ class LiveOnChainClient(OnChainClient):
                         from_label=str(sender.get("name") or ""),
                         to_label=str(recipient.get("name") or ""),
                     )
-            time.sleep(0.30)
         return list(dedup.values())
 
     def fetch_recent_transfers(

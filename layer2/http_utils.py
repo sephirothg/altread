@@ -187,13 +187,3 @@ def symbol_matches_text(
             return True
 
     return False
-
-
-def build_search_query(symbol: str, binance_symbol: str = "") -> str:
-    """Build a focused search query for social APIs."""
-    sym = symbol.strip().upper()
-    if sym.isdigit() or len(sym) <= 2:
-        pair = binance_symbol.upper() or f"{sym}USDT"
-        return f'"${sym}" OR "{pair}"'
-    pair = binance_symbol.upper() or f"{sym}USDT"
-    return f'"{sym}" OR "${sym}" OR "{pair}"'

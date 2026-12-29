@@ -7,7 +7,7 @@ Supports:
 - /unsubscribe         -> unsubscribe current chat from push alerts (queries still work)
 - /myid                -> display current Telegram chat ID
 - /list                -> summary of all watchlist coins (latest price, 24h%, SM L/S, tier)
-- /risk                -> live 5-factor risk score overview across watchlist coins
+- /risk                -> live 7-factor risk score overview across watchlist coins
 - /s <SYM> | /<SYM>    -> fetch live snapshot for ANY Binance USDT-M perp using the
                           exact same Chinese template as live alerts
 """
@@ -148,7 +148,7 @@ class TelegramOnDemandBot:
             "• `/cati` 或 `/s cati` — 查任意币种实时同模板数据（支持全币安永续合约）\n"
             "• `/list` — 查看观察名单最新价格与多空概览\n"
             "• `/onchain` — 查看全部观察币 1h/24h 链上分列总览（已变现/换地址/吸筹/内部搬家）\n"
-            "• `/risk` — 扫描观察名单五维风险评分（P0/P1/P2）\n"
+            "• `/risk` — 扫描观察名单七维风险评分（P0/P1/P2）\n"
             "• `/subscribe` / `/unsubscribe` — 开启或关闭实时警报推送\n"
             "• `/myid` — 查看本对话/群组 Chat ID\n\n"
             f"⏰ 静默规则：北京时间 {self.config.quiet_hours_start_bj:02d}:00-"
@@ -318,7 +318,7 @@ class TelegramOnDemandBot:
         if not coins:
             return "当前观察名单为空。"
 
-        lines = ["🛡️ 五维风险评分实时扫描（0-2分正常｜3-4分P1警惕｜≥5分且≥2因子P0高危）："]
+        lines = ["🛡️ 七维风险评分实时扫描（0-2分正常｜3-4分P1警惕｜≥5分且≥2因子P0高危）："]
         for coin in coins:
             hist = self.poller.detector.get_history(coin.symbol)
             if not hist:

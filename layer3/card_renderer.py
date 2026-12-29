@@ -130,7 +130,7 @@ def _detect_highlights(
             hl.add("sentiment")
         if risk_codes & {"extreme_positive_funding", "elevated_positive_funding"}:
             hl.add("funding")
-        if risk_codes & {"onchain_cex_inflow", "onchain_cex_inflow_minor", "onchain_cex_inflow_24h", "onchain_split_prep"}:
+        if risk_codes & {"onchain_cex_inflow", "onchain_cex_inflow_early", "onchain_realized_24h", "onchain_split"}:
             hl.add("onchain")
         if risk_codes & {"cross_exchange_spot_dump_extreme", "cross_exchange_spot_dump", "cross_exchange_spot_divergence"}:
             hl.add("cross_exchange")

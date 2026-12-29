@@ -69,10 +69,6 @@ class Layer2Analyzer(TriggerHandler):
             if ext_source not in self._sources:
                 self._sources.append(ext_source)
 
-    def add_source(self, source: ContextSource) -> None:
-        """Dynamically attach an extra context source (e.g., custom research notes)."""
-        self._sources.append(source)
-
     def _run_enrichers(self, event: TriggerEvent) -> None:
         for enricher in self.hooks.trigger_enrichers:
             try:

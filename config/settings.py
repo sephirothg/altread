@@ -19,7 +19,6 @@ def _split_csv(raw: str, default: tuple[str, ...] = ()) -> tuple[str, ...]:
 class BinanceConfig:
     base_url: str = "https://fapi.binance.com"
     api_key: str = ""
-    api_secret: str = ""
     timeout_seconds: float = 5.0
     request_delay_ms: int = 100
     ls_ratio_period: str = "5m"
@@ -138,7 +137,6 @@ class OnChainConfig:
     split_min_recipients: int = 3
     timeout_seconds: float = 12.0
     alchemy_api_key: str = ""
-    etherscan_api_key: str = ""
     ledger_state_path: Path | None = Path("data/onchain_ledger.json")
 
 
@@ -200,7 +198,6 @@ def load_config(env_path: str | Path = ".env") -> AppConfig:
         binance=BinanceConfig(
             base_url=get_str("BINANCE_FUTURES_BASE_URL", "https://fapi.binance.com").rstrip("/"),
             api_key=get_str("BINANCE_API_KEY", ""),
-            api_secret=get_str("BINANCE_API_SECRET", ""),
             timeout_seconds=get_float("BINANCE_TIMEOUT_SECONDS", 5.0),
             request_delay_ms=get_int("BINANCE_REQUEST_DELAY_MS", 100),
             ls_ratio_period=get_str("BINANCE_LS_RATIO_PERIOD", "5m"),
@@ -258,7 +255,6 @@ def load_config(env_path: str | Path = ".env") -> AppConfig:
             split_min_recipients=get_int("ONCHAIN_SPLIT_MIN_RECIPIENTS", 3),
             timeout_seconds=get_float("ONCHAIN_TIMEOUT_SECONDS", 12.0),
             alchemy_api_key=get_str("ALCHEMY_API_KEY", ""),
-            etherscan_api_key=get_str("ETHERSCAN_API_KEY", ""),
             ledger_state_path=Path(
                 get_str("ONCHAIN_LEDGER_STATE_PATH", "data/onchain_ledger.json")
             ),

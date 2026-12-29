@@ -355,6 +355,15 @@ class TestLayer3(unittest.TestCase):
         self.assertIn("链上 预热中", mgr.format_24h_outflow_line(snap_empty, has_onchain_config=True))
         self.assertIn("链上 NA(未配链上)", mgr.format_24h_outflow_line(snap_empty, has_onchain_config=False))
 
+    def test_card_renderer_highlights_current_onchain_risk_factor_codes(self) -> None:
+        from layer3.card_renderer import _detect_highlights
+
+        ev = _event("SKYAI")
+        for code in ("onchain_cex_inflow", "onchain_cex_inflow_early", "onchain_realized_24h", "onchain_split"):
+            risk = {"score": 5, "tier": "P0", "factors": [{"code": code, "points": 2}]}
+            hl = _detect_highlights(ev.anomalies, ev.snapshot, risk)
+            self.assertIn("onchain", hl, f"Expected onchain highlight for risk code {code}")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -83,7 +83,6 @@ class LiveCrossExchangeSpotClient(CrossExchangeSpotClient):
         self.include_dex = include_dex
         self._clock = clock
         self._batch_lock = threading.Lock()
-        self._dex_lock = threading.Lock()
         # venue_key -> (fetched_monotonic, {UPPER_SYMBOL: SpotVenueQuote})
         self._batch_cache: dict[str, tuple[float, dict[str, SpotVenueQuote]]] = {}
         # contract_lower -> (fetched_monotonic, SpotVenueQuote | None)
@@ -96,27 +95,6 @@ class LiveCrossExchangeSpotClient(CrossExchangeSpotClient):
         )
         with urllib.request.urlopen(req, timeout=self.timeout_seconds) as resp:
             return json.loads(resp.read().decode("utf-8", errors="replace"))
-
-    def _get_cached_batch(
-        self,
-        venue_key: str,
-        loader: Callable[[], dict[str, SpotVenueQuote]],
-    ) -> dict[str, SpotVenueQuote]:
-        now = self._clock()
-        cached = self._batch_cache.get(venue_key)
-        if cached is not None and (now - cached[0]) < self.cache_ttl_seconds:
-            return cached[1]
-        try:
-            fresh = loader()
-            self._batch_cache[venue_key] = (now, fresh)
-            return fresh
-        except Exception as exc:
-            logger.debug("Cross-exchange batch fetch failed for %s: %s", venue_key, exc)
-            if cached is not None:
-                # Keep stale snapshot briefly rather than dropping venue on transient blip
-                return cached[1]
-            self._batch_cache[venue_key] = (now, {})
-            return {}
 
     def _load_gate(self) -> dict[str, SpotVenueQuote]:
         rows = self._get_json("https://api.gateio.ws/api/v4/spot/tickers")

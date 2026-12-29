@@ -67,7 +67,7 @@ class RiskAssessment:
 
 
 class RiskScorer:
-    """Evaluates 5 objective microstructure & on-chain risk dimensions."""
+    """Evaluates 7 objective microstructure, cross-exchange, & on-chain risk dimensions."""
 
     def __init__(
         self,

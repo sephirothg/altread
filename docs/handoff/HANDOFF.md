@@ -10,7 +10,7 @@
 
 `altcoin_monitor` is a 3-layer quantitative monitoring and 1x-perpetual paper-trading system for Binance USDT-M Perpetual Futures, built on **pure Python 3.11+ stdlib** (zero third-party heavy dependencies, zero cloud LLM token cost).
 
-* **Layer 1 (`layer1/`)**: 100% pure Python stdlib (zero LLM/`layer2` imports). Polls 12 watchlist coins every 60s (`median = 60.0s` live cadence), collecting:
+* **Layer 1 (`layer1/`)**: 100% pure Python stdlib (zero LLM/`layer2` imports). Polls 14 watchlist coins every 60s (`median = 60.0s` live cadence), collecting:
   * Batch-cached Binance 24h tickers & funding/mark prices, 1m klines, Open Interest, 120s-cached 5m Global/Top/Taker ratios & Binance Smart Money whale samples, plus a live 5m Liquidation WebSocket stream;
   * Staggered 5-bucket on-chain transfer tracking (`onchain_flow`, BSC via Alchemy RPC + TON via TonAPI, 4-bucket flow separation: `realized` / `redistributed` / `external_inflow` / `internal_shuffle`, `$50k` hard USD floor, live `fdv_usd`);
   * Cross-exchange spot divergence (`cross_exchange_spot`: Binance Spot, Gate, Bitget, MEXC, KuCoin + DexScreener DEX pools, 90s cache, illiquid venue filtering);
@@ -25,8 +25,8 @@
 
 ## 2. Active Watchlist (`config/coins.json`)
 
-12 active USDT-M perpetual contracts (all 12 configured with on-chain contracts across BSC & TON):
-`LAB`, `4`, `FOLKS`, `ZEST`, `CATI`, `IDOL`, `STAR`, `NOT`, `牛来`, `龙虾`, `我踏马来了`, `HMSTR`.
+14 active USDT-M perpetual contracts (all 14 configured with on-chain contracts across BSC, ETH & TON):
+`LAB`, `4`, `FOLKS`, `ZEST`, `CATI`, `IDOL`, `STAR`, `NOT`, `牛来`, `龙虾`, `我踏马来了`, `HMSTR`, `SKYAI`, `GWEI`.
 *(Note: `EVAA` and `AKE` are historical backtest reference cohorts only and are intentionally NOT in the active watchlist.)*
 
 ---
@@ -34,7 +34,7 @@
 ## 3. Essential Commands & Runtime Paths
 
 * **Python Interpreter (Windows)**: `C:\Users\Sephi\AppData\Local\Python\bin\python.exe` (Python 3.14.7)
-* **Run Full Unit & Contract Test Suite (78 tests, ~0.2s)**:
+* **Run Full Unit & Contract Test Suite (`python -m unittest discover -s tests -q`)**:
   ```powershell
   & "C:\Users\Sephi\AppData\Local\Python\bin\python.exe" -m unittest discover -s tests -q
   ```
