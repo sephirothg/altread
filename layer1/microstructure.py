@@ -36,15 +36,24 @@ from utils.models import AnomalyHit, MarketSnapshot
 logger = logging.getLogger(__name__)
 
 
-def compute_ema(values: Sequence[float], period: int) -> float | None:
-    """Compute exponential moving average for a sequence of closes."""
+def compute_ema_series(values: Sequence[float], period: int) -> list[float | None]:
+    """Compute rolling exponential moving average series aligned to ``values``."""
     if not values or period <= 0 or len(values) < period:
-        return None
+        return [None] * len(values)
     k = 2.0 / (period + 1.0)
+    out: list[float | None] = [None] * (period - 1)
     ema = sum(values[:period]) / period
+    out.append(ema)
     for v in values[period:]:
         ema = v * k + ema * (1.0 - k)
-    return ema
+        out.append(ema)
+    return out
+
+
+def compute_ema(values: Sequence[float], period: int) -> float | None:
+    """Compute exponential moving average for a sequence of closes."""
+    series = compute_ema_series(values, period)
+    return series[-1] if series else None
 
 
 @dataclass(slots=True)
@@ -92,19 +101,33 @@ class Regime4hMetrics:
     broke_7d_high: bool = False
     bar4h_ts_ms: int | None = None
     atr_4h_pct: float | None = None
+    closed_below_ema20_streak: int = 0
+    closed_below_ema50_streak: int = 0
+    two_4h_below_ema20: bool = False
+    two_4h_below_ema50: bool = False
 
 
 @dataclass(slots=True)
 class Stealth12hMetrics:
-    """12h price compression, 4h/12h OI expansion, retail L/S shift, and 24h taker sell metrics."""
+    """12h/48h price compression, native-coin OI expansion/unwind, GLS/TLS shift, and 24h taker sell."""
 
     px_change_12h_pct: float
     range_12h_pct: float
     oi_change_12h_pct: float
     oi_usd_now: float
     oi_change_4h_pct: float | None = None
+    oi_change_24h_pct: float | None = None
+    oi_change_48h_pct: float | None = None
+    oi_native_now: float | None = None
+    oi_change_unit: str = "native_coin"
     ls_change_4h_pct: float | None = None
     ls_change_12h_pct: float | None = None
+    ls_change_24h_pct: float | None = None
+    ls_change_48h_pct: float | None = None
+    gls_now: float | None = None
+    gls_prev_24h: float | None = None
+    tls_change_24h_pct: float | None = None
+    tls_change_48h_pct: float | None = None
     taker_sell_24h_usd: float | None = None
     taker_sell_24h_tokens: float | None = None
     taker_net_24h_usd: float | None = None
@@ -233,8 +256,10 @@ class LiveMicrostructureClient(MicrostructureDataClient):
                     self._regime_cache[binance_symbol] = (now, None)
                 return None
             last_close = closes[-1]
-            ema20 = compute_ema(closes, 20)
-            ema50 = compute_ema(closes, 50)
+            ema20_series = compute_ema_series(closes, 20)
+            ema50_series = compute_ema_series(closes, 50)
+            ema20 = ema20_series[-1]
+            ema50 = ema50_series[-1]
             if ema20 is not None and ema50 is not None:
                 if last_close > ema20 and last_close > ema50:
                     regime = "bullish"
@@ -246,6 +271,23 @@ class LiveMicrostructureClient(MicrostructureDataClient):
                 regime = "bullish" if last_close > ema20 else "bearish"
             else:
                 regime = "neutral"
+
+            # Count consecutive *closed* 4H candles below EMA20 and EMA50 (exclude in-progress last bar)
+            closed_end = len(closes) - 1 if len(closes) >= 22 else len(closes)
+            below_e20_streak = 0
+            for idx in range(closed_end - 1, -1, -1):
+                e20_v = ema20_series[idx]
+                if e20_v is not None and closes[idx] < e20_v:
+                    below_e20_streak += 1
+                else:
+                    break
+            below_e50_streak = 0
+            for idx in range(closed_end - 1, -1, -1):
+                e50_v = ema50_series[idx]
+                if e50_v is not None and closes[idx] < e50_v:
+                    below_e50_streak += 1
+                else:
+                    break
 
             # Extract 72h washout low, 7d range/volume baseline, EMA ribbon gap, and active 4H bar.
             ema_ribbon_gap_pct = (
@@ -339,6 +381,10 @@ class LiveMicrostructureClient(MicrostructureDataClient):
                 broke_7d_high=broke_7d,
                 bar4h_ts_ms=b_ts,
                 atr_4h_pct=atr_4h_pct,
+                closed_below_ema20_streak=below_e20_streak,
+                closed_below_ema50_streak=below_e50_streak,
+                two_4h_below_ema20=below_e20_streak >= 2,
+                two_4h_below_ema50=below_e50_streak >= 2,
             )
         except Exception as exc:
             logger.debug("4H regime fetch unavailable for %s: %s", binance_symbol, exc)
@@ -412,12 +458,17 @@ class LiveMicrostructureClient(MicrostructureDataClient):
             f_oi = self._pool.submit(
                 self._get_json,
                 "/futures/data/openInterestHist",
-                {"symbol": binance_symbol, "period": "1h", "limit": 14},
+                {"symbol": binance_symbol, "period": "1h", "limit": 50},
             )
             f_ls = self._pool.submit(
                 self._get_json,
                 "/futures/data/globalLongShortAccountRatio",
-                {"symbol": binance_symbol, "period": "1h", "limit": 13},
+                {"symbol": binance_symbol, "period": "1h", "limit": 50},
+            )
+            f_tls = self._pool.submit(
+                self._get_json,
+                "/futures/data/topLongShortPositionRatio",
+                {"symbol": binance_symbol, "period": "1h", "limit": 50},
             )
             klines = f_kl.result()
             oi_hist = f_oi.result()
@@ -445,8 +496,27 @@ class LiveMicrostructureClient(MicrostructureDataClient):
             px_chg = (c_end / c_start - 1.0) * 100.0
             range_pct = (hi - lo) / lo * 100.0
 
-            oi_start = float(oi_hist[-12].get("sumOpenInterestValue") or 0.0)
-            oi_end = float(oi_hist[-1].get("sumOpenInterestValue") or 0.0)
+            # Prefer coin-denominated native OI (sumOpenInterest) to eliminate price-inflation distortion.
+            # Fallback to sumOpenInterestValue only if legacy test payloads omit sumOpenInterest.
+            def _extract_oi(row: dict[str, Any], key: str) -> float:
+                try:
+                    return float(row.get(key) or 0.0)
+                except (TypeError, ValueError):
+                    return 0.0
+
+            has_native = (
+                _extract_oi(oi_hist[-1], "sumOpenInterest") > 0
+                and _extract_oi(oi_hist[-12], "sumOpenInterest") > 0
+            )
+            oi_key = "sumOpenInterest" if has_native else "sumOpenInterestValue"
+            oi_unit = "native_coin" if has_native else "usd_notional_fallback"
+
+            oi_start = _extract_oi(oi_hist[-12], oi_key)
+            oi_end = _extract_oi(oi_hist[-1], oi_key)
+            oi_usd_end = _extract_oi(oi_hist[-1], "sumOpenInterestValue") or (
+                oi_end * c_end if has_native else oi_end
+            )
+            oi_native_end = _extract_oi(oi_hist[-1], "sumOpenInterest") if has_native else None
             if oi_start <= 0 or oi_end <= 0:
                 with self._lock:
                     self._stealth_cache[binance_symbol] = (now, None)
@@ -454,24 +524,67 @@ class LiveMicrostructureClient(MicrostructureDataClient):
             oi_chg = (oi_end / oi_start - 1.0) * 100.0
             oi_chg_4h: float | None = None
             if len(oi_hist) >= 5:
-                oi_4h_start = float(oi_hist[-5].get("sumOpenInterestValue") or 0.0)
+                oi_4h_start = _extract_oi(oi_hist[-5], oi_key)
                 if oi_4h_start > 0:
                     oi_chg_4h = round((oi_end / oi_4h_start - 1.0) * 100.0, 2)
+            oi_chg_24h: float | None = None
+            if len(oi_hist) >= 24:
+                oi_24h_start = _extract_oi(oi_hist[-24], oi_key)
+                if oi_24h_start > 0:
+                    oi_chg_24h = round((oi_end / oi_24h_start - 1.0) * 100.0, 2)
+            oi_chg_48h: float | None = None
+            if len(oi_hist) >= 48:
+                oi_48h_start = _extract_oi(oi_hist[-48], oi_key)
+                if oi_48h_start > 0:
+                    oi_chg_48h = round((oi_end / oi_48h_start - 1.0) * 100.0, 2)
 
-            # Optional 1h Global L/S shift to detect counter-retail shorting fuel vs crowded-long traps
+            # 1h Global L/S shift (4h / 12h / 24h / 48h) for chip handoff & squeeze fuel
             ls_chg_4h: float | None = None
             ls_chg_12h: float | None = None
+            ls_chg_24h: float | None = None
+            ls_chg_48h: float | None = None
+            gls_now: float | None = None
+            gls_prev_24h: float | None = None
             try:
                 ls_hist = f_ls.result()
                 if isinstance(ls_hist, list) and len(ls_hist) >= 5:
-                    ls_now = float(ls_hist[-1].get("longShortRatio") or 0.0)
-                    ls_4h = float(ls_hist[-5].get("longShortRatio") or 0.0)
-                    if ls_now > 0 and ls_4h > 0:
-                        ls_chg_4h = round((ls_now / ls_4h - 1.0) * 100.0, 2)
-                    if len(ls_hist) >= 12:
-                        ls_12h = float(ls_hist[-12].get("longShortRatio") or 0.0)
-                        if ls_now > 0 and ls_12h > 0:
-                            ls_chg_12h = round((ls_now / ls_12h - 1.0) * 100.0, 2)
+                    ls_now_v = float(ls_hist[-1].get("longShortRatio") or 0.0)
+                    if ls_now_v > 0:
+                        gls_now = round(ls_now_v, 4)
+                        ls_4h = float(ls_hist[-5].get("longShortRatio") or 0.0)
+                        if ls_4h > 0:
+                            ls_chg_4h = round((ls_now_v / ls_4h - 1.0) * 100.0, 2)
+                        if len(ls_hist) >= 12:
+                            ls_12h = float(ls_hist[-12].get("longShortRatio") or 0.0)
+                            if ls_12h > 0:
+                                ls_chg_12h = round((ls_now_v / ls_12h - 1.0) * 100.0, 2)
+                        if len(ls_hist) >= 24:
+                            ls_24h = float(ls_hist[-24].get("longShortRatio") or 0.0)
+                            if ls_24h > 0:
+                                gls_prev_24h = round(ls_24h, 4)
+                                ls_chg_24h = round((ls_now_v / ls_24h - 1.0) * 100.0, 2)
+                        if len(ls_hist) >= 48:
+                            ls_48h = float(ls_hist[-48].get("longShortRatio") or 0.0)
+                            if ls_48h > 0:
+                                ls_chg_48h = round((ls_now_v / ls_48h - 1.0) * 100.0, 2)
+            except Exception:
+                pass
+
+            # 1h Top-trader Position L/S shift (24h / 48h) to check whether whales follow retail
+            tls_chg_24h: float | None = None
+            tls_chg_48h: float | None = None
+            try:
+                tls_hist = f_tls.result()
+                if isinstance(tls_hist, list) and len(tls_hist) >= 24:
+                    tls_now_v = float(tls_hist[-1].get("longShortRatio") or 0.0)
+                    if tls_now_v > 0:
+                        tls_24h = float(tls_hist[-24].get("longShortRatio") or 0.0)
+                        if tls_24h > 0:
+                            tls_chg_24h = round((tls_now_v / tls_24h - 1.0) * 100.0, 2)
+                        if len(tls_hist) >= 48:
+                            tls_48h = float(tls_hist[-48].get("longShortRatio") or 0.0)
+                            if tls_48h > 0:
+                                tls_chg_48h = round((tls_now_v / tls_48h - 1.0) * 100.0, 2)
             except Exception:
                 pass
 
@@ -479,10 +592,20 @@ class LiveMicrostructureClient(MicrostructureDataClient):
                 px_change_12h_pct=round(px_chg, 2),
                 range_12h_pct=round(range_pct, 2),
                 oi_change_12h_pct=round(oi_chg, 2),
-                oi_usd_now=round(oi_end, 2),
+                oi_usd_now=round(oi_usd_end, 2),
                 oi_change_4h_pct=oi_chg_4h,
+                oi_change_24h_pct=oi_chg_24h,
+                oi_change_48h_pct=oi_chg_48h,
+                oi_native_now=round(oi_native_end, 2) if oi_native_end is not None else None,
+                oi_change_unit=oi_unit,
                 ls_change_4h_pct=ls_chg_4h,
                 ls_change_12h_pct=ls_chg_12h,
+                ls_change_24h_pct=ls_chg_24h,
+                ls_change_48h_pct=ls_chg_48h,
+                gls_now=gls_now,
+                gls_prev_24h=gls_prev_24h,
+                tls_change_24h_pct=tls_chg_24h,
+                tls_change_48h_pct=tls_chg_48h,
                 taker_sell_24h_usd=taker_sell_24h_usd,
                 taker_sell_24h_tokens=taker_sell_24h_tokens,
                 taker_net_24h_usd=taker_net_24h_usd,
@@ -592,6 +715,10 @@ class MicrostructureSignalProvider(SignalProvider):
                     "broke_3d_high": regime_4h.broke_3d_high,
                     "broke_7d_high": regime_4h.broke_7d_high,
                     "bar4h_ts_ms": regime_4h.bar4h_ts_ms,
+                    "closed_below_ema20_streak": regime_4h.closed_below_ema20_streak,
+                    "closed_below_ema50_streak": regime_4h.closed_below_ema50_streak,
+                    "two_4h_below_ema20": regime_4h.two_4h_below_ema20,
+                    "two_4h_below_ema50": regime_4h.two_4h_below_ema50,
                 }
             )
         if bar15m is not None:
@@ -612,8 +739,18 @@ class MicrostructureSignalProvider(SignalProvider):
                     "oi_change_12h_pct": stealth.oi_change_12h_pct,
                     "oi_usd_12h_now": stealth.oi_usd_now,
                     "oi_change_4h_pct": stealth.oi_change_4h_pct,
+                    "oi_change_24h_pct": stealth.oi_change_24h_pct,
+                    "oi_change_48h_pct": stealth.oi_change_48h_pct,
+                    "oi_native_now": stealth.oi_native_now,
+                    "oi_change_unit": stealth.oi_change_unit,
                     "ls_change_4h_pct": stealth.ls_change_4h_pct,
                     "ls_change_12h_pct": stealth.ls_change_12h_pct,
+                    "ls_change_24h_pct": stealth.ls_change_24h_pct,
+                    "ls_change_48h_pct": stealth.ls_change_48h_pct,
+                    "gls_now": stealth.gls_now,
+                    "gls_prev_24h": stealth.gls_prev_24h,
+                    "tls_change_24h_pct": stealth.tls_change_24h_pct,
+                    "tls_change_48h_pct": stealth.tls_change_48h_pct,
                     "taker_sell_24h_usd": stealth.taker_sell_24h_usd,
                     "taker_sell_24h_tokens": stealth.taker_sell_24h_tokens,
                     "taker_net_24h_usd": stealth.taker_net_24h_usd,

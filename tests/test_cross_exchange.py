@@ -82,21 +82,28 @@ class CrossExchangeTests(unittest.TestCase):
         scorer = RiskScorer()
         thresholds = Layer1Thresholds()
 
-        # Stage 1: +5% divergence -> warning (P1 with elevated 30d zone)
+        # Stage 1: +5% divergence -> warning (P1 when paired with 4H structural weakness in high zone)
         quotes_warn = [
             SpotVenueQuote("Gate", 15.0, 40_000_000.0),
             SpotVenueQuote("KuCoin", 15.2, 8_000_000.0),
         ]
         cx_warn = evaluate_cross_exchange_quotes(15.80, quotes_warn)
         self.assertEqual(cx_warn["status"], "warning")
-        snap_warn = _snap(15.80, low_30d=1.0, extra={"cross_exchange_spot": cx_warn})
+        snap_warn = _snap(
+            15.80,
+            low_30d=1.0,
+            extra={
+                "cross_exchange_spot": cx_warn,
+                "microstructure": {"regime_4h": "bearish", "two_4h_below_ema20": True},
+            },
+        )
         hit_warn = rule.evaluate(snap_warn, [], thresholds, coin)
         self.assertIsNotNone(hit_warn)
         self.assertEqual(hit_warn.rule_name, "cross_exchange_spot_divergence")
         risk_warn = scorer.evaluate(snap_warn, [], thresholds)
-        self.assertEqual(risk_warn.tier, "P1")  # +2 zone + +2 divergence = 4 -> P1
+        self.assertEqual(risk_warn.tier, "P1")  # 2/3 dims (Structure + Cross-exchange) -> P1
 
-        # Stage 2: +24% divergence -> critical + P0 even without 30d low!
+        # Stage 2: +24% nuclear detachment -> critical + P0 even without 30d low!
         quotes_crit = [
             SpotVenueQuote("Gate", 12.95, 49_000_000.0),
             SpotVenueQuote("KuCoin", 13.50, 12_000_000.0),

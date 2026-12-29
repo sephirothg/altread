@@ -22,27 +22,50 @@ class ExitControls(unittest.TestCase):
         self.sim.on_snapshot(self.coin, self.snapshot())
         self.pos = self.sim.positions["TEST"]
 
-    def snapshot(self, price=100, status="normal", premium=0, flow=30000):
+    def snapshot(
+        self,
+        price=100,
+        status="normal",
+        premium=0,
+        flow=30000,
+        *,
+        two_4h_below_ema20=False,
+        gls_surge=0.0,
+        oi_48h=0.0,
+        regime_4h="bullish",
+    ):
         self.now += timedelta(minutes=1)
         return MarketSnapshot(
             "TEST", "TESTUSDT", self.now, price, 100000, 10000000, 10000,
             low_30d=30, funding_rate=0.0006, long_short_ratio=1.0,
             extra_signals={
-                "microstructure": {"regime_4h": "bullish", "bar15m_classification": "none"},
+                "microstructure": {
+                    "regime_4h": regime_4h,
+                    "bar15m_classification": "none",
+                    "two_4h_below_ema20": two_4h_below_ema20,
+                    "ls_change_48h_pct": gls_surge,
+                    "oi_change_48h_pct": oi_48h,
+                },
                 "onchain_flow": {"realized_24h_live_usd": 300000, "realized_1h_usd": flow},
                 "cross_exchange_spot": {"status": status, "effective_premium_pct": premium},
             },
         )
 
     def test_background_only_and_missing_confirmation(self):
-        for change, expected in [({}, "P1"), ({"status": "unavailable"}, "P0"),
-                                 ({"flow": 50000}, "P0"), ({"premium": 8}, "P0")]:
+        # Background-only (realized_24h + funding + high zone) stays P2 (no weak-factor P0 padding!);
+        # 2/3 dims -> P1; 3/3 dims or critical CX dump + confirmation -> P0!
+        for change, expected, expect_ts in [
+            ({}, "P2", True),
+            ({"two_4h_below_ema20": True, "gls_surge": 30.0, "regime_4h": "bearish"}, "P1", False),
+            ({"two_4h_below_ema20": True, "gls_surge": 30.0, "flow": 160000, "regime_4h": "bearish"}, "P0", False),
+            ({"premium": 8, "flow": 160000}, "P0", False),
+        ]:
             with self.subTest(change=change):
                 s = self.snapshot(**change)
                 self.detector.evaluate(self.coin, s)
                 risk = s.extra_signals["risk_assessment"]
                 self.assertEqual(risk["tier"], expected)
-                self.assertEqual(risk["trend_supported"], expected == "P1")
+                self.assertEqual(risk["trend_supported"], expect_ts)
                 if expected == "P0":
                     self.assertTrue(s.extra_signals["launch_assessment"]["vetoed"])
 
@@ -53,7 +76,7 @@ class ExitControls(unittest.TestCase):
         )
         handler = Mock()
         pipeline = MonitorPipeline(handler, manager)
-        initial = self.snapshot(flow=50000)
+        initial = self.snapshot(flow=160000, two_4h_below_ema20=True, gls_surge=30.0, regime_4h="bearish")
         first = self.detector.evaluate(self.coin, initial)
         self.assertEqual(first.priority, "P0")
         pipeline.handle_trigger(first)
@@ -98,7 +121,10 @@ class ExitControls(unittest.TestCase):
             Layer3Config(cooldown_state_path=None, decision_log_path=None),
             dry_run=True, now_fn=lambda: self.now,
         )
-        first = self.detector.evaluate(self.coin, self.snapshot(flow=50000))
+        first = self.detector.evaluate(
+            self.coin,
+            self.snapshot(flow=160000, two_4h_below_ema20=True, gls_surge=30.0, regime_4h="bearish"),
+        )
         hard = self.detector.evaluate(self.coin, self.snapshot(premium=15))
         pipeline = MonitorPipeline(Mock(), manager, async_dispatch=True)
         gate = Event()
@@ -125,17 +151,20 @@ class ExitControls(unittest.TestCase):
         self.assertFalse(self.sim.on_snapshot(self.coin, s))
 
     def test_score_only_escalation_and_restart(self):
-        s = self.snapshot(flow=50000)
+        s = self.snapshot(flow=160000, two_4h_below_ema20=True, gls_surge=30.0, regime_4h="bearish")
         self.detector.evaluate(self.coin, s)
         self.sim.on_snapshot(self.coin, s)
         restored = PerpPosition.from_dict(self.pos.to_dict())
         self.sim.positions["TEST"] = restored
         self.assertFalse(self.sim.on_snapshot(self.coin, s))
-        s = self.snapshot(flow=200000)
-        s.funding_rate = 0.001
-        s.extra_signals["microstructure"].update(
-            bar15m_classification="solid_breakdown", bar15m_body_pct=-8, regime_4h="bearish"
+        s = self.snapshot(
+            flow=200000,
+            two_4h_below_ema20=True,
+            gls_surge=40.0,
+            oi_48h=-25.0,
+            regime_4h="bearish",
         )
+        s.extra_signals["cross_exchange_spot"]["effective_premium_pct"] = 5.0
         self.detector.evaluate(self.coin, s)
         self.assertTrue(s.extra_signals["risk_assessment"]["hard_exit"])
         self.sim.on_snapshot(self.coin, s)

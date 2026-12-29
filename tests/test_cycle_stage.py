@@ -243,32 +243,39 @@ class TestCycleStageAndMilestones(unittest.TestCase):
         from layer1.detector import AnomalyDetector
         from datetime import timedelta
 
-        detector = AnomalyDetector(Layer1Config())
+        detector = AnomalyDetector(Layer1Config(), rules=[])
         coin = CoinConfig(symbol="IDOL", binance_symbol="IDOLUSDT")
         t0 = datetime(2026, 12, 26, 7, 0, tzinfo=timezone.utc)
+        ms_p1 = {"regime_4h": "bearish", "two_4h_below_ema20": True, "ls_change_48h_pct": 28.0}
         s0 = _snap("IDOL", price=0.031, funding=0.00075)
+        s0.low_30d = 0.015
         s0.timestamp = t0
+        s0.extra_signals["microstructure"] = dict(ms_p1)
         s0.extra_signals["onchain_flow"] = {"realized_1h_usd": 55_000.0, "realized_1h_pct": 0.04}
-        # First observation: $55k (+2 early) + +0.075% funding (+1) = score 3 -> P1 fires!
+        # First observation: 2/3 dims (2x4H EMA20 break + GLS +28%) -> P1 fires!
         ev1 = detector.evaluate(coin, s0)
         self.assertIsNotNone(ev1)
         assert ev1 is not None
         self.assertEqual(ev1.priority, "P1")
 
-        # 15 minutes later, exact same $55k still sitting in 1h rolling window -> suppressed!
+        # 15 minutes later, exact same 2/3-dim state -> suppressed inside 2h event merge!
         s1 = _snap("IDOL", price=0.031, funding=0.00075)
+        s1.low_30d = 0.015
         s1.timestamp = t0 + timedelta(minutes=15)
+        s1.extra_signals["microstructure"] = dict(ms_p1)
         s1.extra_signals["onchain_flow"] = {"realized_1h_usd": 55_000.0, "realized_1h_pct": 0.04}
         self.assertIsNone(detector.evaluate(coin, s1))
 
-        # 20 minutes later, fresh +$100k more deposited ($155k total, score climbs to 4) -> fires immediately!
+        # 20 minutes later, fresh $155k 1h onchain inflow joins as 3rd dimension -> upgrades immediately to P0!
         s2 = _snap("IDOL", price=0.031, funding=0.00075)
+        s2.low_30d = 0.015
         s2.timestamp = t0 + timedelta(minutes=20)
+        s2.extra_signals["microstructure"] = dict(ms_p1)
         s2.extra_signals["onchain_flow"] = {"realized_1h_usd": 155_000.0, "realized_1h_pct": 0.12}
         ev3 = detector.evaluate(coin, s2)
         self.assertIsNotNone(ev3)
         assert ev3 is not None
-        self.assertEqual(ev3.priority, "P1")
+        self.assertEqual(ev3.priority, "P0")
 
 
 if __name__ == "__main__":

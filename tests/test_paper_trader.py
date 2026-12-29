@@ -179,7 +179,8 @@ class TestPaperTradingSimulator(unittest.TestCase):
         self.assertEqual(risk.tier, "P2")
         self.assertLess(risk.score, 3)
 
-        # 2) Unchanged P0 rolling window must be deduped for 60m in AnomalyDetector
+        # 2) Unchanged 3D-resonance P0 rolling window must be deduped for 4h in AnomalyDetector
+        # and MUST NOT re-fire after brief P0->P1 oscillation!
         det = AnomalyDetector(Layer1Config(), rules=[])
         coin = CoinConfig(symbol="STAR", binance_symbol="STARUSDT")
         s_p0 = _snap(
@@ -188,11 +189,16 @@ class TestPaperTradingSimulator(unittest.TestCase):
             ts=T0,
             funding_rate=0.0006,
             extra={
+                "microstructure": {
+                    "regime_4h": "bearish",
+                    "two_4h_below_ema20": True,
+                    "ls_change_48h_pct": 32.0,
+                },
                 "onchain_flow": {
                     "chain": "bsc",
                     "realized_1h_pct": 0.40,
                     "realized_1h_usd": 180_000.0,
-                }
+                },
             },
         )
         s_p0.low_30d = 0.015

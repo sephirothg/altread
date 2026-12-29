@@ -146,48 +146,59 @@ class TestRiskScorer(unittest.TestCase):
         normal = _snap(price=0.09, oi=10_000_000.0, low_30d=0.08)
         r_norm = scorer.evaluate(normal, [normal], thresholds)
         self.assertEqual(r_norm.tier, "P2")
-        self.assertLess(r_norm.score, 3)
+        self.assertEqual(r_norm.resonance_dims, 0)
 
-        # Single strong factor alone (on-chain CEX inflow +3) -> P1, NOT P0
-        single = _snap(
-            price=0.10,
-            low_30d=0.08,
-            onchain={"cex_inflow_pct": 0.45, "cex_inflow_usd": 120_000.0},
-        )
-        r_single = scorer.evaluate(single, [normal], thresholds)
-        self.assertEqual(r_single.score, 3)
-        self.assertEqual(r_single.tier, "P1")
-
-        # Elevated 30d zone (3.2x -> +2) + aggressive sell dump (-2.5%, taker 0.45 -> +1) -> P1 (score=3)
-        pivot = _snap(
-            price=0.312,
-            oi=9_900_000.0,
+        # Single weak-factor combos (high zone + positive funding + onchain_split + lagged SM + static GLS) -> P2!
+        wolf_cry = _snap(
+            price=0.32,
             low_30d=0.10,
-            taker_ratio=0.45,
-            whale_long_avg=0.31,
+            global_ls=3.20,
+            sm_net_1h=-250_000.0,
+            onchain={"realized_24h_live_usd": 220_000.0, "max_split_recipients": 6, "max_split_pct": 0.4},
         )
+        wolf_cry.funding_rate = 0.0012
+        r_wolf = scorer.evaluate(wolf_cry, [prev], thresholds)
+        self.assertEqual(r_wolf.tier, "P2")
+        self.assertEqual(r_wolf.resonance_dims, 0)
+
+        # 2/3 independent dimensions in high zone (2x4H EMA20 break + GLS surge >= +20%) -> P1
+        pivot = _snap(price=0.30, low_30d=0.10)
+        pivot.extra_signals["microstructure"] = {
+            "regime_4h": "bearish",
+            "two_4h_below_ema20": True,
+            "ls_change_48h_pct": 38.0,
+            "tls_change_48h_pct": -4.0,
+        }
         r_pivot = scorer.evaluate(pivot, [prev], thresholds)
         self.assertEqual(r_pivot.tier, "P1")
-        self.assertEqual(r_pivot.score, 3)
+        self.assertEqual(r_pivot.resonance_dims, 2)
 
-        # Multi-factor resonance -> P0:
-        # CEX inflow (+3) + 3.05x elevated zone (+2) + OI unwind -5% & drop -4.7% (+2)
-        # + broke below whale avg 0.31 (+2) + long liq wave 250k (+2) = 11 pts, 5 factors
-        crash = _snap(
-            price=0.305,
-            oi=9_500_000.0,
-            low_30d=0.10,
-            whale_long_avg=0.31,
-            whale_long_oi_share=25.0,
-            liq_long_usd=250_000.0,
-            liq_short_usd=10_000.0,
-            liq_covered=5,
-            onchain={"cex_inflow_pct": 0.60, "cex_inflow_usd": 180_000.0},
-        )
+        # 3/3 independent dimensions -> P0 (Structure + Chip handoff + 48h native OI unwind)
+        crash = _snap(price=0.28, low_30d=0.10)
+        crash.extra_signals["microstructure"] = {
+            "regime_4h": "bearish",
+            "two_4h_below_ema20": True,
+            "ls_change_48h_pct": 85.0,
+            "tls_change_48h_pct": -10.0,
+            "oi_change_48h_pct": -22.5,
+        }
         r_crash = scorer.evaluate(crash, [prev], thresholds)
         self.assertEqual(r_crash.tier, "P0")
-        self.assertGreaterEqual(r_crash.score, 5)
-        self.assertGreaterEqual(len(r_crash.factors), 2)
+        self.assertEqual(r_crash.resonance_dims, 3)
+        self.assertGreaterEqual(r_crash.score, 6)
+
+        # Stage-2 short waterfall (2x4H < EMA50 + GLS surge + reverse native OI surge >= +15%) -> P0!
+        waterfall = _snap(price=0.20, low_30d=0.10)
+        waterfall.extra_signals["microstructure"] = {
+            "regime_4h": "bearish",
+            "two_4h_below_ema20": True,
+            "two_4h_below_ema50": True,
+            "ls_change_48h_pct": 140.0,
+            "oi_change_48h_pct": 28.0,
+        }
+        r_wf = scorer.evaluate(waterfall, [prev], thresholds)
+        self.assertEqual(r_wf.tier, "P0")
+        self.assertIn("oi_native_short_waterfall", {f.code for f in r_wf.factors})
 
     def test_squeeze_markup_dampens_premature_p0_until_breakdown_or_spot_dump(self) -> None:
         scorer = RiskScorer()
@@ -199,6 +210,7 @@ class TestRiskScorer(unittest.TestCase):
             onchain={"realized_1h_pct": 0.02, "realized_1h_usd": 10_000.0, "realized_24h_live_usd": 200_000.0},
         )
         s_mid.funding_rate = 0.0015
+        s_mid.extra_signals["microstructure"] = {"regime_4h": "bullish", "bar15m_classification": "none"}
         s_mid.extra_signals["cross_exchange_spot"] = {
             "status": "normal",
             "effective_premium_pct": 0.7,
@@ -206,11 +218,12 @@ class TestRiskScorer(unittest.TestCase):
             "lead_venue": "Gate",
         }
         r_mid = scorer.evaluate(s_mid, [], thresholds)
-        self.assertEqual(r_mid.score, 6)
-        self.assertEqual(r_mid.tier, "P1")
-        self.assertTrue(r_mid.dampened_from_p0)
+        self.assertEqual(r_mid.tier, "P2")
+        self.assertTrue(r_mid.trend_supported)
 
+        # Critical >=8% external spot dump + 2x4H breakdown escalates directly to P0
         s_dump = _snap(price=17.0, low_30d=1.0, global_ls=0.35)
+        s_dump.extra_signals["microstructure"] = {"regime_4h": "bearish", "two_4h_below_ema20": True}
         s_dump.extra_signals["cross_exchange_spot"] = {
             "status": "critical",
             "effective_premium_pct": 8.5,
@@ -229,20 +242,69 @@ class TestRiskScorer(unittest.TestCase):
 
         crash = _snap(
             symbol="IDOL",
-            price=0.305,
+            price=0.28,
             oi=9_400_000.0,
             low_30d=0.10,
             whale_long_avg=0.31,
             whale_long_oi_share=22.0,
-            onchain={"cex_inflow_pct": 0.50, "cex_inflow_usd": 150_000.0},
+            onchain={"cex_inflow_pct": 0.50, "cex_inflow_usd": 160_000.0},
         )
+        crash.extra_signals["microstructure"] = {
+            "regime_4h": "bearish",
+            "two_4h_below_ema20": True,
+            "ls_change_48h_pct": 45.0,
+            "oi_change_48h_pct": -18.0,
+        }
         event = detector.evaluate(coin, crash)
         self.assertIsNotNone(event)
         assert event is not None
         self.assertEqual(event.priority, "P0")
         self.assertIn("risk_assessment", event.extra_context)
         self.assertEqual(event.extra_context["risk_assessment"]["tier"], "P0")
+        self.assertEqual(event.extra_context["risk_assessment"]["resonance_dims"], 3)
         self.assertTrue(any(h.rule_name == "risk_critical" for h in event.anomalies))
+
+        # Verify P0 -> P1 oscillation does NOT clear P0 dedup state or re-fire P1 inside 4h!
+        osc_p1 = _snap(
+            symbol="IDOL",
+            price=0.275,
+            oi=9_400_000.0,
+            low_30d=0.10,
+            ts=crash.timestamp + timedelta(minutes=5),
+        )
+        osc_p1.extra_signals["microstructure"] = {
+            "regime_4h": "bearish",
+            "two_4h_below_ema20": True,
+            "ls_change_48h_pct": 45.0,
+        }
+        self.assertIsNone(detector.evaluate(coin, osc_p1))
+
+        # Returning to P0 10m later at similar price (-3%) stays merged inside 4h window!
+        back_p0 = _snap(
+            symbol="IDOL",
+            price=0.27,
+            oi=9_300_000.0,
+            low_30d=0.10,
+            ts=crash.timestamp + timedelta(minutes=15),
+            onchain={"cex_inflow_pct": 0.50, "cex_inflow_usd": 160_000.0},
+        )
+        back_p0.extra_signals["microstructure"] = dict(crash.extra_signals["microstructure"])
+        self.assertIsNone(detector.evaluate(coin, back_p0))
+
+        # Fresh -25% price step breakdown breaks through the 4h merge window!
+        step_p0 = _snap(
+            symbol="IDOL",
+            price=0.21,
+            oi=9_200_000.0,
+            low_30d=0.10,
+            ts=crash.timestamp + timedelta(minutes=30),
+            onchain={"cex_inflow_pct": 0.50, "cex_inflow_usd": 160_000.0},
+        )
+        step_p0.extra_signals["microstructure"] = dict(crash.extra_signals["microstructure"])
+        ev_step = detector.evaluate(coin, step_p0)
+        self.assertIsNotNone(ev_step)
+        assert ev_step is not None
+        self.assertEqual(ev_step.priority, "P0")
 
 
 class TestQuietHoursAndTierCooldowns(unittest.TestCase):
@@ -369,6 +431,56 @@ class TestQuietHoursAndTierCooldowns(unittest.TestCase):
             pipeline.handle_trigger(_event_with_tier("LAB", "P2")).decision.status,
             "suppressed_cooldown",
         )
+
+    def test_event_merge_4h_p0_suppresses_lower_tiers_and_allows_minus_20pct_step(self) -> None:
+        """Default 4h P0 merge blocks P1/P2 follow-up spam and breaks through on fresh -20% price drop."""
+        clock = _FakeClock(datetime(2026, 12, 28, 6, 0, tzinfo=timezone.utc))
+        channel = _RecordingChannel()
+        l2 = _CountingLayer2Handler()
+        cfg = Layer3Config(
+            cooldown_minutes=30,
+            p1_cooldown_minutes=120,
+            p0_cooldown_minutes=240,
+            p0_price_step_breakthrough_pct=20.0,
+            p0_bypass_layer2=True,
+            quiet_hours_enabled=False,
+            decision_log_path=None,
+        )
+        manager = Layer3AlertManager(
+            cfg,
+            cooldown_manager=CooldownManager(30, now_fn=clock),
+            channel=channel,
+            dry_run=False,
+            now_fn=clock,
+        )
+        pipeline = MonitorPipeline(l2, manager)
+
+        ev_p0 = _event_with_tier("SKYAI", "P0", score=6)
+        ev_p0.snapshot.price = 0.080
+        self.assertTrue(pipeline.handle_trigger(ev_p0).decision.alert_sent)
+
+        # 5m later: P1 and P2 on the same coin are suppressed by the recent P0!
+        clock.advance(minutes=5)
+        self.assertEqual(
+            pipeline.handle_trigger(_event_with_tier("SKYAI", "P1", score=4)).decision.status,
+            "suppressed_cooldown",
+        )
+        self.assertEqual(
+            pipeline.handle_trigger(_event_with_tier("SKYAI", "P2")).decision.status,
+            "suppressed_cooldown",
+        )
+
+        # 30m later: another P0 at -10% ($0.072) stays merged inside 4h window
+        clock.advance(minutes=25)
+        ev_p0_mild = _event_with_tier("SKYAI", "P0", score=6)
+        ev_p0_mild.snapshot.price = 0.072
+        self.assertEqual(pipeline.handle_trigger(ev_p0_mild).decision.status, "suppressed_cooldown")
+
+        # 45m later: fresh -25% step breakdown ($0.060) breaks through the 4h merge window!
+        clock.advance(minutes=15)
+        ev_p0_step = _event_with_tier("SKYAI", "P0", score=6)
+        ev_p0_step.snapshot.price = 0.060
+        self.assertTrue(pipeline.handle_trigger(ev_p0_step).decision.alert_sent)
 
 
 if __name__ == "__main__":

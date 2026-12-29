@@ -273,17 +273,17 @@ class TestOnChainMonitor(unittest.TestCase):
         self.assertEqual(fired_hits[0].rule_name, "onchain_cex_inflow")
         self.assertEqual(fired_hits[0].metadata["event_type"], "realized_24h_cumulative")
 
-        # Verify NO blind minutes between 5m polls: minute +1 still surfaces cached 24h realized to RiskScorer!
+        # Verify NO blind minutes between 5m polls: minute +1 still surfaces cached 24h realized
+        # in onchain_flow for cards/text while stale 24h ledger alone does NOT pad RiskScorer P0!
         clock.advance(60)
         s_mid = _snap(price=0.025)
         sig_mid = provider.collect(coin, s_mid, [])
         self.assertFalse(sig_mid["is_fresh_poll"])
         self.assertAlmostEqual(sig_mid["realized_24h_live_usd"], 160_000.0)
         s_mid.extra_signals["onchain_flow"] = sig_mid
-        # Rule does not spam on non-fresh poll, yet RiskScorer STILL sees the $160k 24h realized dump!
         self.assertIsNone(rule.evaluate(s_mid, [], Layer1Thresholds(), coin))
         risk = RiskScorer().evaluate(s_mid, [], Layer1Thresholds())
-        self.assertTrue(any(f.code == "onchain_realized_24h" for f in risk.factors))
+        self.assertEqual(risk.tier, "P2")
 
     def test_redistribute_not_sold_separates_from_realized_and_tracks_avg_price(self) -> None:
         clock = _FakeClock()

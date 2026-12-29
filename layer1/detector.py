@@ -36,11 +36,11 @@ class AnomalyDetector:
         self.risk_scorer = risk_scorer or RiskScorer()
         self.launch_scorer = launch_scorer or LaunchScorer()
         self._history: dict[str, deque[MarketSnapshot]] = {}
-        # Tracks last emitted pure-P0 and pure-P1 states per symbol so an unchanged 1h rolling window
-        # (e.g. a single past on-chain transfer) does not re-broadcast every 10-15 minutes.
-        # symbol -> (score, frozenset(factor_codes), realized_1h_usd, timestamp_sec)
-        self._last_p0_state: dict[str, tuple[int, frozenset[str], float, float]] = {}
-        self._last_p1_state: dict[str, tuple[int, frozenset[str], float, float]] = {}
+        # Tracks last emitted P0 and P1 event-merge state per symbol so an active wave
+        # does not oscillate P0<->P1 and re-broadcast every 10-15 minutes.
+        # symbol -> (score, resonance_dims, hard_exit, ref_price, timestamp_sec)
+        self._last_p0_state: dict[str, tuple[int, int, bool, float, float]] = {}
+        self._last_p1_state: dict[str, tuple[int, int, float, float]] = {}
         # Tracks last emitted launch stage per symbol: symbol -> (stage, score, timestamp_sec)
         self._last_launch_state: dict[str, tuple[str, int, float]] = {}
 
@@ -81,27 +81,37 @@ class AnomalyDetector:
         risk = self.risk_scorer.evaluate(
             snapshot, prior_snapshots, effective_thresholds, coin=coin, adaptive=adaptive
         )
-        onchain_sig = snapshot.extra_signals.get("onchain_flow")
-        r1_usd = (
-            float(onchain_sig.get("realized_1h_usd", onchain_sig.get("cex_inflow_usd") or 0.0))
-            if isinstance(onchain_sig, dict)
-            else 0.0
-        )
-        curr_codes = frozenset(f.code for f in risk.factors)
+        risk_dict = risk.to_dict()
         now_s = snapshot.timestamp.timestamp()
+        is_hard_exit = bool(risk_dict.get("hard_exit"))
+        ms_sig = snapshot.extra_signals.get("microstructure")
+        regime_4h = str(ms_sig.get("regime_4h") or "unknown") if isinstance(ms_sig, dict) else "unknown"
 
         if risk.tier == "P0":
             prev_p0 = self._last_p0_state.get(coin.symbol)
+            # Event-level 4h merge window: re-fire inside 4h ONLY on fresh hard_exit escalation
+            # or an additional -20% price breakdown step from the last P0 alert price.
+            price_step_break = bool(
+                prev_p0 is not None
+                and prev_p0[3] > 0
+                and snapshot.price > 0
+                and snapshot.price <= prev_p0[3] * 0.80
+            )
+            fresh_hard_escalation = bool(prev_p0 is not None and is_hard_exit and not prev_p0[2])
             is_fresh_p0 = (
-                bool(anomalies)
-                or prev_p0 is None
-                or (now_s - prev_p0[3]) >= 3600.0
-                or risk.score > prev_p0[0]
-                or bool(curr_codes - prev_p0[1])
-                or (r1_usd - prev_p0[2]) >= 50_000.0
+                prev_p0 is None
+                or (now_s - prev_p0[4]) >= 4 * 3600.0
+                or price_step_break
+                or fresh_hard_escalation
             )
             if is_fresh_p0:
-                self._last_p0_state[coin.symbol] = (risk.score, curr_codes, r1_usd, now_s)
+                self._last_p0_state[coin.symbol] = (
+                    risk.score,
+                    risk.resonance_dims,
+                    is_hard_exit,
+                    snapshot.price,
+                    now_s,
+                )
                 anomalies.append(
                     AnomalyHit(
                         rule_name="risk_critical",
@@ -110,23 +120,37 @@ class AnomalyDetector:
                         baseline_value=0.0,
                         threshold=float(self.risk_scorer.p0_score_threshold),
                         severity="high",
-                        description=f"P0 risk score {risk.score}: {risk.summary_zh}",
-                        metadata=risk.to_dict(),
+                        description=f"P0 risk score {risk.score} ({risk.resonance_dims}/3 dims): {risk.summary_zh}",
+                        metadata=risk_dict,
                     )
                 )
         elif risk.tier == "P1":
-            self._last_p0_state.pop(coin.symbol, None)
+            # Do NOT clear _last_p0_state on P0->P1 oscillation; prevents rapid P0/P1 ping-pong spam!
+            prev_p0 = self._last_p0_state.get(coin.symbol)
+            suppressed_by_recent_p0 = prev_p0 is not None and (now_s - prev_p0[4]) < 4 * 3600.0
             prev_p1 = self._last_p1_state.get(coin.symbol)
+            p1_price_step = bool(
+                prev_p1 is not None
+                and prev_p1[2] > 0
+                and snapshot.price > 0
+                and snapshot.price <= prev_p1[2] * 0.85
+            )
             is_fresh_p1 = (
-                bool(anomalies)
-                or prev_p1 is None
-                or (now_s - prev_p1[3]) >= 3600.0
-                or risk.score > prev_p1[0]
-                or bool(curr_codes - prev_p1[1])
-                or (r1_usd - prev_p1[2]) >= 50_000.0
+                not suppressed_by_recent_p0
+                and (
+                    prev_p1 is None
+                    or (now_s - prev_p1[3]) >= 2 * 3600.0
+                    or risk.resonance_dims > prev_p1[1]
+                    or p1_price_step
+                )
             )
             if is_fresh_p1:
-                self._last_p1_state[coin.symbol] = (risk.score, curr_codes, r1_usd, now_s)
+                self._last_p1_state[coin.symbol] = (
+                    risk.score,
+                    risk.resonance_dims,
+                    snapshot.price,
+                    now_s,
+                )
                 anomalies.append(
                     AnomalyHit(
                         rule_name="risk_pivot_warning",
@@ -135,16 +159,19 @@ class AnomalyDetector:
                         baseline_value=0.0,
                         threshold=float(self.risk_scorer.p1_score_threshold),
                         severity="medium",
-                        description=f"P1 risk score {risk.score}: {risk.summary_zh}",
-                        metadata=risk.to_dict(),
+                        description=f"P1 risk score {risk.score} ({risk.resonance_dims}/3 dims): {risk.summary_zh}",
+                        metadata=risk_dict,
                     )
                 )
         else:
-            # Clear P0/P1 dedup state once risk cools back to P2
-            self._last_p0_state.pop(coin.symbol, None)
-            self._last_p1_state.pop(coin.symbol, None)
+            # Clear P0/P1 dedup state once risk cools back to P2 and structure recovers (or >= 4h/2h elapsed)
+            prev_p0 = self._last_p0_state.get(coin.symbol)
+            if prev_p0 is not None and (regime_4h == "bullish" or (now_s - prev_p0[4]) >= 4 * 3600.0):
+                self._last_p0_state.pop(coin.symbol, None)
+            prev_p1 = self._last_p1_state.get(coin.symbol)
+            if prev_p1 is not None and (regime_4h == "bullish" or (now_s - prev_p1[3]) >= 2 * 3600.0):
+                self._last_p1_state.pop(coin.symbol, None)
 
-        risk_dict = risk.to_dict()
         snapshot.extra_signals["risk_assessment"] = risk_dict
         launch = self.launch_scorer.evaluate(
             snapshot,

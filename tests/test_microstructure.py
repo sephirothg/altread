@@ -169,12 +169,13 @@ class TestMicrostructureSignals(unittest.TestCase):
         assert hit is not None
         self.assertEqual(hit.rule_name, "solid_breakdown")
 
-        # RiskScorer picks up both extreme positive funding (+2) and solid_15m_breakdown (+1) -> P1 (score >= 3)
+        # RiskScorer records solid_15m_breakdown as auxiliary context (NOT P0 padding)
+        # and strictly excludes isolated positive funding from P0/P1 scoring!
         risk = RiskScorer().evaluate(snap, (), Layer1Thresholds())
         codes = {f.code for f in risk.factors}
-        self.assertIn("extreme_positive_funding", codes)
+        self.assertNotIn("extreme_positive_funding", codes)
         self.assertIn("solid_15m_breakdown", codes)
-        self.assertGreaterEqual(risk.score, 3)
+        self.assertEqual(risk.tier, "P2")
 
     def test_priority1_stealth_oi_compression_with_cooldown(self) -> None:
         clock = _FakeClock()
@@ -310,7 +311,17 @@ class TestMicrostructureSignals(unittest.TestCase):
                 if path == "/fapi/v1/klines":
                     return klines
                 if path == "/futures/data/openInterestHist":
-                    return [{"sumOpenInterestValue": str(10_000_000 + i * 100_000)} for i in range(14)]
+                    return [
+                        {
+                            "sumOpenInterest": str(100_000 + i * 1_000),
+                            "sumOpenInterestValue": str(10_000_000 + i * 100_000),
+                        }
+                        for i in range(50)
+                    ]
+                if path == "/futures/data/globalLongShortAccountRatio":
+                    return [{"longShortRatio": str(0.90 + i * 0.01)} for i in range(50)]
+                if path == "/futures/data/topLongShortPositionRatio":
+                    return [{"longShortRatio": str(1.50 - i * 0.002)} for i in range(50)]
                 return []
 
         live = _MockLiveClient()
@@ -318,6 +329,10 @@ class TestMicrostructureSignals(unittest.TestCase):
         self.assertIsNotNone(stealth)
         assert stealth is not None
         self.assertIn(("/fapi/v1/klines", {"symbol": "IDOLUSDT", "interval": "1h", "limit": 25}), seen_params)
+        self.assertEqual(stealth.oi_change_unit, "native_coin")
+        self.assertIsNotNone(stealth.oi_change_48h_pct)
+        self.assertIsNotNone(stealth.ls_change_48h_pct)
+        self.assertIsNotNone(stealth.tls_change_48h_pct)
         self.assertAlmostEqual(stealth.taker_sell_24h_usd or 0.0, 1_440_000.0)
         self.assertAlmostEqual(stealth.taker_net_24h_usd or 0.0, -480_000.0)
 
@@ -329,6 +344,56 @@ class TestMicrostructureSignals(unittest.TestCase):
         self.assertAlmostEqual(ms["taker_sell_24h_tokens"], 14_400.0)
         self.assertAlmostEqual(ms["taker_net_24h_usd"], -480_000.0)
         self.assertAlmostEqual(ms["taker_sell_share_24h_pct"], 60.0)
+        self.assertEqual(ms["oi_change_unit"], "native_coin")
+
+    def test_native_coin_oi_ignores_price_inflation_and_detects_2x4h_ema_break(self) -> None:
+        """Native coin OI must NOT inflate with price; 2 consecutive closed 4H < EMA20/50 detected."""
+        # Price rallies +50% (USD notional OI up +35%), while native coin OI actually DROPS -10%!
+        klines_1h = [
+            [i * 3600000, "100", "105", "95", "100", "1000", 0, "100000", 100, "500", "50000", "0"]
+            for i in range(25)
+        ]
+        oi_hist = []
+        for i in range(50):
+            native = 1_000_000.0 * (1.0 - 0.10 * (i / 49.0))
+            notional = native * (1.0 + 0.50 * (i / 49.0))
+            oi_hist.append({"sumOpenInterest": f"{native:.2f}", "sumOpenInterestValue": f"{notional:.2f}"})
+
+        # Build 65 4H candles: 62 bullish around 100, then 2 closed breakdown bars at 70, plus 1 live bar
+        klines_4h = []
+        for i in range(65):
+            c = 100.0 if i < 62 else 70.0
+            klines_4h.append([i * 14400000, str(c), str(c * 1.02), str(c * 0.98), str(c), "1000", 0, "100000"])
+
+        class _NativeMockClient(LiveMicrostructureClient):
+            def _get_json(self, path, params):
+                if path == "/fapi/v1/klines" and params.get("interval") == "4h":
+                    return klines_4h
+                if path == "/fapi/v1/klines":
+                    return klines_1h
+                if path == "/futures/data/openInterestHist":
+                    return oi_hist
+                if path == "/futures/data/globalLongShortAccountRatio":
+                    return [{"longShortRatio": str(0.80 if i < 20 else 1.25)} for i in range(50)]
+                if path == "/futures/data/topLongShortPositionRatio":
+                    return [{"longShortRatio": "1.40"} for _ in range(50)]
+                return []
+
+        client = _NativeMockClient()
+        stealth = client.fetch_12h_stealth_metrics("SKYAIUSDT")
+        self.assertIsNotNone(stealth)
+        assert stealth is not None
+        self.assertEqual(stealth.oi_change_unit, "native_coin")
+        self.assertLess(stealth.oi_change_12h_pct, 0.0)
+        self.assertLess(stealth.oi_change_48h_pct or 0.0, -8.0)
+        self.assertGreater(stealth.ls_change_48h_pct or 0.0, 50.0)
+
+        regime = client.fetch_4h_regime("SKYAIUSDT")
+        self.assertIsNotNone(regime)
+        assert regime is not None
+        self.assertTrue(regime.two_4h_below_ema20)
+        self.assertTrue(regime.two_4h_below_ema50)
+        self.assertGreaterEqual(regime.closed_below_ema20_streak, 2)
 
 
 if __name__ == "__main__":

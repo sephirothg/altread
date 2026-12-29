@@ -134,7 +134,8 @@ class TestAdaptiveScaling(unittest.TestCase):
         self.assertEqual(a_mid.bar15m_move_pct, 5.5)
         self.assertEqual(a_mid.risk_1m_drop_pct, 4.0)
 
-        # Verify RiskScorer still fires severe +3 on $155k 1h cash-out at $140M FDV (top NOT blinded!)
+        # Verify RiskScorer still fires severe onchain_cex_inflow on $155k 1h cash-out at $140M FDV
+        # when combined with structural breakdown + chip handoff (3/3 dims -> P0, top NOT blinded!)
         s_top_dump = _snap(
             price=0.70,
             oi_usd=25_000_000.0,
@@ -142,8 +143,17 @@ class TestAdaptiveScaling(unittest.TestCase):
             atr_4h_pct=28.0,
             onchain={"realized_1h_usd": 155_000.0, "realized_1h_pct": 0.11},
         )
+        s_top_dump.extra_signals["microstructure"].update(
+            {
+                "regime_4h": "bearish",
+                "two_4h_below_ema20": True,
+                "ls_change_48h_pct": 35.0,
+                "tls_change_48h_pct": -5.0,
+            }
+        )
         risk = RiskScorer().evaluate(s_top_dump, (), Layer1Thresholds(), coin=coin)
         self.assertEqual(risk.tier, "P0")
+        self.assertEqual(risk.resonance_dims, 3)
         self.assertIn("onchain_cex_inflow", {f.code for f in risk.factors})
 
     def test_median_atr_resists_single_parabolic_spike(self) -> None:

@@ -104,15 +104,43 @@ class Layer3AlertManager:
             key += ":HARD"
         return key, minutes
 
-    def _record_event(self, key: str) -> None:
-        self.cooldown.record_alert(key)
+    def _record_event(self, key: str, *, price: float | None = None) -> None:
+        self.cooldown.record_alert(key, price=price)
+        base_sym = key.split(":", 1)[0]
         if key.endswith(":P0:HARD"):
-            self.cooldown.record_alert(key.removesuffix(":HARD"))
+            self.cooldown.record_alert(f"{base_sym}:P0", price=price)
+            # High-priority P0 suppresses immediate P1/P2 follow-up spam on the same coin
+            self.cooldown.record_alert(f"{base_sym}:P1", price=price)
+            self.cooldown.record_alert(base_sym, price=price)
+        elif key.endswith(":P0"):
+            self.cooldown.record_alert(f"{base_sym}:P1", price=price)
+            self.cooldown.record_alert(base_sym, price=price)
+        elif key.endswith(":P1"):
+            self.cooldown.record_alert(base_sym, price=price)
+
+    def _is_p0_breakthrough(self, event: TriggerEvent, key: str) -> bool:
+        """Allow an active-wave P0 breakthrough if price drops another >=20% step."""
+        if (event.priority or "P2").upper() != "P0":
+            return False
+        step_pct = float(getattr(self.config, "p0_price_step_breakthrough_pct", 20.0) or 0.0)
+        if step_pct <= 0.0:
+            return False
+        snap_px = float(event.snapshot.price or 0.0)
+        if snap_px <= 0.0:
+            return False
+        base_p0_key = f"{event.symbol.upper()}:P0"
+        last_px = self.cooldown.last_alert_price(key) or self.cooldown.last_alert_price(base_p0_key)
+        if last_px is None or last_px <= 0.0:
+            return False
+        drop_pct = (1.0 - snap_px / last_px) * 100.0
+        return drop_pct >= step_pct
 
     def is_in_cooldown_for_event(self, event: TriggerEvent) -> tuple[bool, float, int]:
         """Check whether the event's tier bucket is currently in cooldown."""
         key, cd_min = self.event_bucket(event)
         remaining = self.cooldown.remaining_seconds(key, cooldown_minutes=cd_min)
+        if remaining > 0.0 and self._is_p0_breakthrough(event, key):
+            return False, 0.0, cd_min
         return remaining > 0.0, remaining, cd_min
 
     def is_quiet_hours(self, now: datetime | None = None) -> bool:
@@ -1303,10 +1331,17 @@ class Layer3AlertManager:
         if isinstance(ms, dict) and ms:
             out["microstructure"] = {
                 "regime_4h": ms.get("regime_4h"),
+                "two_4h_below_ema20": ms.get("two_4h_below_ema20"),
+                "two_4h_below_ema50": ms.get("two_4h_below_ema50"),
                 "oi_to_24h_vol_ratio": ms.get("oi_to_24h_vol_ratio"),
                 "atr_4h_pct": ms.get("atr_4h_pct"),
                 "bar15m_classification": ms.get("bar15m_classification"),
                 "oi_change_12h_pct": ms.get("oi_change_12h_pct"),
+                "oi_change_24h_pct": ms.get("oi_change_24h_pct"),
+                "oi_change_48h_pct": ms.get("oi_change_48h_pct"),
+                "oi_change_unit": ms.get("oi_change_unit"),
+                "ls_change_24h_pct": ms.get("ls_change_24h_pct"),
+                "ls_change_48h_pct": ms.get("ls_change_48h_pct"),
                 "px_change_12h_pct": ms.get("px_change_12h_pct"),
                 "taker_sell_24h_usd": ms.get("taker_sell_24h_usd"),
                 "taker_net_24h_usd": ms.get("taker_net_24h_usd"),
@@ -1337,6 +1372,9 @@ class Layer3AlertManager:
             out["risk_assessment"] = {
                 "score": risk.get("score"),
                 "tier": risk.get("tier"),
+                "resonance_dims": risk.get("resonance_dims"),
+                "resonance_labels": risk.get("resonance_labels"),
+                "high_zone": risk.get("high_zone"),
                 "hard_exit": risk.get("hard_exit"),
                 "summary_zh": risk.get("summary_zh"),
                 "factors": [
@@ -1584,8 +1622,7 @@ class Layer3AlertManager:
         layer1_passed = event.has_anomalies
         layer2_passed = bool(judgment is not None and judgment.passed)
         cd_key, cd_min = self.event_bucket(event)
-        remaining = self.cooldown.remaining_seconds(cd_key, cooldown_minutes=cd_min)
-        cooldown_active = remaining > 0.0
+        cooldown_active, remaining, cd_min = self.is_in_cooldown_for_event(event)
 
         if not self.config.enabled:
             decision = AlertDecision(
@@ -1688,7 +1725,7 @@ class Layer3AlertManager:
 
         if self.dry_run:
             if self.record_cooldown_in_dry_run:
-                self._record_event(cd_key)
+                self._record_event(cd_key, price=event.snapshot.price)
             decision = AlertDecision(
                 event_id=event.event_id,
                 symbol=event.symbol,
@@ -1728,7 +1765,7 @@ class Layer3AlertManager:
             metadata=send_meta,
         )
         if result.delivered:
-            self._record_event(cd_key)
+            self._record_event(cd_key, price=event.snapshot.price)
             decision = AlertDecision(
                 event_id=event.event_id,
                 symbol=event.symbol,
