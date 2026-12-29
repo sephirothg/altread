@@ -47,6 +47,7 @@ class PerpPosition:
     last_funding_slot: int = 0  # floor(epoch_sec / (8*3600))
     last_add_ts: float = 0.0
     last_trim_ts: float = 0.0
+    last_p0_ts: float = 0.0
     last_milestone_trim_ts: float = 0.0
     last_concentration_trim_ts: float = 0.0
     trail_t1_done: bool = False
@@ -103,6 +104,7 @@ class PerpPosition:
             fees_paid_usd=float(data.get("fees_paid_usd", 0.0)),
             last_funding_slot=int(data.get("last_funding_slot", 0)),
             last_add_ts=float(data.get("last_add_ts", 0.0)),
+            last_p0_ts=float(data.get("last_p0_ts", data.get("last_trim_ts", 0.0))),
             last_trim_ts=float(data.get("last_trim_ts", 0.0)),
             last_milestone_trim_ts=float(data.get("last_milestone_trim_ts", 0.0)),
             last_concentration_trim_ts=float(data.get("last_concentration_trim_ts", 0.0)),
@@ -176,6 +178,7 @@ class PaperTradingSimulator:
         initial_cash_usd: float = 600_000.0,
         max_cost_per_coin_usd: float = 180_000.0,
         max_single_coin_nav_pct: float = 25.0,
+        max_trail_drawdown_pct: float = 35.0,
         taker_fee_rate: float = 0.0004,
         maker_fee_rate: float = 0.0002,
         state_path: Path | None = Path("data/paper_portfolio.json"),
@@ -186,6 +189,9 @@ class PaperTradingSimulator:
         self.initial_cash_usd = initial_cash_usd
         self.max_cost_per_coin_usd = max_cost_per_coin_usd
         self.max_single_coin_nav_pct = max_single_coin_nav_pct
+        if not 28 <= max_trail_drawdown_pct < 100:
+            raise ValueError("Invalid trailing drawdown limit")
+        self.max_trail_drawdown_pct = max_trail_drawdown_pct
         self.taker_fee_rate = taker_fee_rate
         self.maker_fee_rate = maker_fee_rate
         self.state_path = state_path
@@ -445,6 +451,11 @@ class PaperTradingSimulator:
             return None
         frac = min(1.0, max(0.0, fraction))
         sell_qty = pos.qty * frac
+        remaining_notional = max(0.0, pos.qty - sell_qty) * price
+        # Cleanly close residual dust stubs (< $2,500) rather than leaving zombie positions
+        if frac < 1.0 and remaining_notional < 2_500.0:
+            sell_qty = pos.qty
+            frac = 1.0
         notional = sell_qty * price
         if notional < 500.0 and frac < 0.99:
             return None
@@ -627,9 +638,28 @@ class PaperTradingSimulator:
             risk_score = int(risk.get("score") or 0)
             cx_prem = float(cx.get("effective_premium_pct") or 0.0) if isinstance(cx, dict) else 0.0
             oc_r1_usd = float(oc.get("realized_1h_usd", oc.get("cex_inflow_usd") or 0.0)) if isinstance(oc, dict) else 0.0
+            strong_outflow = (
+                snapshot.smart_money_net_1h_usd is not None
+                and snapshot.smart_money_net_1h_usd <= -adaptive.sm_outflow_1h_usd * 0.5
+            )
+            defer_trail = (
+                risk.get("trend_supported") and not strong_outflow
+                and pos.drawdown_from_peak_pct > -self.max_trail_drawdown_pct
+            )
+            trail_two = (
+                pos.peak_gain_pct >= 120 and pos.drawdown_from_peak_pct <= -28
+                and not pos.trail_t2_done and not defer_trail
+            )
+            trail_one = (
+                pos.peak_gain_pct >= 60 and pos.drawdown_from_peak_pct <= -22
+                and not pos.trail_t1_done and not pos.trail_t2_done and not defer_trail
+                and (risk_score >= 2 or strong_outflow or ms.get("regime_4h") == "bearish"
+                     or ms.get("bar15m_classification") == "solid_breakdown"
+                     or pos.drawdown_from_peak_pct <= -self.max_trail_drawdown_pct)
+            )
             launch_vetoed = bool(
-                launch.get("vetoed")
-                or risk_tier == "P0"
+                risk_tier in {"P0", "P1"} or trail_one or trail_two
+                or launch.get("vetoed")
                 or cx_prem >= 4.0
                 or oc_r1_usd >= adaptive.onchain_1h_severe_usd
             )
@@ -646,12 +676,13 @@ class PaperTradingSimulator:
                 # 3a) P0 Critical Exit Risk -> immediate escape on hard dump; 4h cooldown on defensive 50% trim
                 if risk_tier == "P0":
                     is_hard_dump = (
-                        "cross_exchange_spot_dump" in hit_rules
+                        risk.get("hard_exit")
+                        or "cross_exchange_spot_dump" in hit_rules
                         or risk_score >= 8
                         or cx_prem >= 8.0
                     )
-                    min_p0_cd = 600.0 if (is_hard_dump or pos.unrealized_pnl_pct >= 10.0) else (4 * 3600.0)
-                    if (now_ts - pos.last_trim_ts) >= min_p0_cd:
+                    min_p0_cd = 600.0 if is_hard_dump else (4 * 3600.0)
+                    if is_hard_dump or now_ts - pos.last_p0_ts >= min_p0_cd:
                         self._cancel_orders_for_symbol_locked(pos.symbol)
                         if is_hard_dump:
                             frac, act = 1.0, "EXIT"
@@ -669,9 +700,51 @@ class PaperTradingSimulator:
                             now_ts=now_ts,
                         )
                         if t is not None:
+                            if trail_one or trail_two:
+                                pos.trail_t1_done = True
+                            if trail_two and frac >= 0.80:
+                                pos.trail_t2_done = True
+                            pos.last_p0_ts = now_ts
                             emitted.append(t)
 
-                # 3b) P1 Pivot Warning while meaningfully in profit -> harvest 30%
+                # 3b) Trailing High-Water-Mark Profit Lock (never round-trip a big winner!)
+                elif trail_two:
+                    self._cancel_orders_for_symbol_locked(pos.symbol)
+                    t = self._execute_sell_locked(
+                        pos,
+                        price=snapshot.price,
+                        fraction=0.80,
+                        action="EXIT",
+                        reason_zh=(
+                            f"移动止盈二档保护：曾最高浮盈+{pos.peak_gain_pct:.0f}%，现自高点回撤"
+                            f"{pos.drawdown_from_peak_pct:.1f}%，减仓80%"
+                        ),
+                        ts_iso=ts_iso,
+                        now_ts=now_ts,
+                    )
+                    if t is not None:
+                        pos.trail_t2_done = True
+                        pos.trail_t1_done = True
+                        emitted.append(t)
+                elif trail_one:
+                    self._cancel_orders_for_symbol_locked(pos.symbol)
+                    t = self._execute_sell_locked(
+                        pos,
+                        price=snapshot.price,
+                        fraction=0.50,
+                        action="TRIM",
+                        reason_zh=(
+                            f"移动止盈一档保护：曾最高浮盈+{pos.peak_gain_pct:.0f}%，现回撤"
+                            f"{pos.drawdown_from_peak_pct:.1f}%且盘面转弱，减仓50%"
+                        ),
+                        ts_iso=ts_iso,
+                        now_ts=now_ts,
+                    )
+                    if t is not None:
+                        pos.trail_t1_done = True
+                        emitted.append(t)
+
+                # 3c) P1 Pivot Warning while meaningfully in profit -> harvest 30%
                 elif (
                     risk_tier == "P1"
                     and (now_ts - pos.last_trim_ts) >= 4 * 3600.0
@@ -693,7 +766,7 @@ class PaperTradingSimulator:
                     if t is not None:
                         emitted.append(t)
 
-                # 3c) Cycle Milestone Profit Harvesting (scale out 20% into liquidity at >= +50% gain)
+                # 3d) Cycle Milestone Profit Harvesting (scale out 20% into liquidity at >= +50% gain)
                 elif (
                     (hit_rules & {"milestone_cycle_multiple", "milestone_90d_high"})
                     and pos.unrealized_pnl_pct >= 50.0
@@ -706,54 +779,6 @@ class PaperTradingSimulator:
                         fraction=0.20,
                         action="TRIM",
                         reason_zh=f"触达阶段里程碑，分批止盈20%（当前浮盈{pos.unrealized_pnl_pct:+.1f}%）",
-                        ts_iso=ts_iso,
-                        now_ts=now_ts,
-                    )
-                    if t is not None:
-                        emitted.append(t)
-
-                # 3d) Trailing High-Water-Mark Profit Lock (never round-trip a big winner!)
-                elif pos.peak_gain_pct >= 120.0 and pos.drawdown_from_peak_pct <= -28.0 and not pos.trail_t2_done:
-                    pos.trail_t2_done = True
-                    self._cancel_orders_for_symbol_locked(pos.symbol)
-                    t = self._execute_sell_locked(
-                        pos,
-                        price=snapshot.price,
-                        fraction=0.80,
-                        action="EXIT",
-                        reason_zh=(
-                            f"移动止盈二档保护：曾最高浮盈+{pos.peak_gain_pct:.0f}%，现自高点回撤"
-                            f"{pos.drawdown_from_peak_pct:.1f}%，锁定80%利润"
-                        ),
-                        ts_iso=ts_iso,
-                        now_ts=now_ts,
-                    )
-                    if t is not None:
-                        emitted.append(t)
-                elif (
-                    pos.peak_gain_pct >= 60.0
-                    and pos.drawdown_from_peak_pct <= -22.0
-                    and not pos.trail_t1_done
-                    and (
-                        risk_score >= 2
-                        or str(ms.get("regime_4h") or "") == "bearish"
-                        or (
-                            snapshot.smart_money_net_1h_usd is not None
-                            and snapshot.smart_money_net_1h_usd <= -(adaptive.sm_outflow_1h_usd * 0.5)
-                        )
-                    )
-                ):
-                    pos.trail_t1_done = True
-                    self._cancel_orders_for_symbol_locked(pos.symbol)
-                    t = self._execute_sell_locked(
-                        pos,
-                        price=snapshot.price,
-                        fraction=0.50,
-                        action="TRIM",
-                        reason_zh=(
-                            f"移动止盈一档保护：曾最高浮盈+{pos.peak_gain_pct:.0f}%，现回撤"
-                            f"{pos.drawdown_from_peak_pct:.1f}%且盘面转弱，减仓50%"
-                        ),
                         ts_iso=ts_iso,
                         now_ts=now_ts,
                     )
@@ -788,7 +813,7 @@ class PaperTradingSimulator:
             # --------------------------------------------------------------
             # 4) SCALE-IN / ADD LOGIC (Deploy $600k cash on high-conf liftoffs)
             # --------------------------------------------------------------
-            if not launch_vetoed and risk_tier != "P0":
+            if not launch_vetoed and not any(t.action in {"EXIT", "TRIM"} for t in emitted):
                 l_stage = str(launch.get("stage") or "NONE")
                 l_conf = int(launch.get("confidence_pct", launch.get("score") or 0))
                 l_ep = launch.get("entry_plan") if isinstance(launch.get("entry_plan"), dict) else None

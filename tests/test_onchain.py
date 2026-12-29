@@ -7,6 +7,12 @@ from collections.abc import Sequence
 
 from config.settings import Layer1Thresholds, Layer3Config, OnChainConfig
 from config.watchlist import CoinConfig
+from layer1.holder_clusters import (
+    HolderNode,
+    build_holder_clusters,
+    render_cluster_html,
+    render_cluster_markdown,
+)
 from layer1.onchain import (
     HolderDiscoveryResult,
     OnChainAnomalyRule,
@@ -37,6 +43,7 @@ class _FakeOnChainClient(OnChainClient):
         self.dex_pools: set[str] = {"0xdexpool_pancake"}
         self.cex_addrs: set[str] = set()
         self.transfers: list[OnChainTransfer] = []
+        self.last_queried_addresses: list[str] = []
 
     def discover_top_holders(self, chain: str, contract: str, *, limit: int = 8) -> list[str]:
         return self.holders[:limit]
@@ -56,6 +63,7 @@ class _FakeOnChainClient(OnChainClient):
         *,
         limit_per_address: int = 15,
     ) -> list[OnChainTransfer]:
+        self.last_queried_addresses = list(watched_addresses)
         return list(self.transfers)
 
 
@@ -289,6 +297,159 @@ class TestOnChainMonitor(unittest.TestCase):
         self.assertIsNotNone(hit)
         assert hit is not None
         self.assertEqual(hit.rule_name, "onchain_redistribute")
+
+    def test_unwatched_retail_dex_churn_ignored_while_whale_cex_deposit_still_caught(self) -> None:
+        """Regression test for high-DEX-volume pairs (e.g. SKYAI): retail PancakeSwap swaps must not inflate realized outflow."""
+        clock = _FakeClock()
+        client = _FakeOnChainClient()
+        cfg = OnChainConfig(enabled=True, poll_interval_seconds=60, large_transfer_usd_floor=50_000.0)
+        provider = OnChainSignalProvider(cfg, client=client, now_fn=clock)
+        rule = OnChainAnomalyRule(cfg)
+        coin = _idol_coin()
+
+        # Warmup
+        self.assertEqual(provider.collect(coin, _snap(price=0.025), []), {})
+
+        # 1) 20 unwatched retail swaps to PancakeSwap LP ($10k each = $200k) + one $80k MEV DEX swap
+        #    + 10 small unwatched retail CEX deposits ($10k each = $100k) + small retail wallet transfers
+        clock.advance(65)
+        client.transfers = [
+            OnChainTransfer(f"dex_retail_{i}", clock.t - 30 + i, f"0xretail_{i}", "0xdexpool_pancake", 400_000)
+            for i in range(20)
+        ] + [
+            OnChainTransfer("dex_mev_big", clock.t - 5, "0xmev_arb_bot", "0xdexpool_pancake", 3_200_000),
+        ] + [
+            OnChainTransfer(
+                f"cex_retail_{i}",
+                clock.t - 20 + i,
+                f"0xretail_cex_{i}",
+                "0xc882b111a75c0c657fc507c04fbfcd2cc984f071",
+                400_000,
+            )
+            for i in range(10)
+        ] + [
+            OnChainTransfer("retail_p2p", clock.t - 8, "0xretail_a", "0xretail_b", 600_000),
+        ]
+        s1 = _snap(price=0.025)
+        sig1 = provider.collect(coin, s1, [])
+        self.assertEqual(sig1["realized_1h_usd"], 0.0)
+        self.assertEqual(sig1["realized_24h_live_usd"], 0.0)
+        self.assertEqual(sig1["redistributed_1h_usd"], 0.0)
+        s1.extra_signals["onchain_flow"] = sig1
+        self.assertIsNone(rule.evaluate(s1, [], Layer1Thresholds(), coin))
+
+        # 2) Unwatched #15 whale makes a single $120k CEX deposit -> MUST STILL be caught!
+        clock.advance(65)
+        client.transfers.append(
+            OnChainTransfer(
+                "whale15_cex",
+                clock.t - 5,
+                "0xunwatched_whale_15",
+                "0xc882b111a75c0c657fc507c04fbfcd2cc984f071",
+                4_800_000,
+            )
+        )
+        s2 = _snap(price=0.025)
+        sig2 = provider.collect(coin, s2, [])
+        self.assertAlmostEqual(sig2["realized_1h_usd"], 120_000.0)
+        s2.extra_signals["onchain_flow"] = sig2
+        hit = rule.evaluate(s2, [], Layer1Thresholds(), coin)
+        self.assertIsNotNone(hit)
+        assert hit is not None
+        self.assertEqual(hit.rule_name, "onchain_cex_inflow")
+
+    def test_hop2_child_wallet_enrolled_catches_subsequent_cex_dex_sell_and_expires(self) -> None:
+        """2-hop tracking: whale -> new child A ($100k) auto-watches A for 72h and catches A -> DEX/CEX sell."""
+        clock = _FakeClock()
+        client = _FakeOnChainClient()
+        cfg = OnChainConfig(enabled=True, poll_interval_seconds=60, large_transfer_usd_floor=50_000.0)
+        provider = OnChainSignalProvider(cfg, client=client, now_fn=clock)
+        rule = OnChainAnomalyRule(cfg)
+        coin = _idol_coin()
+
+        # Warmup
+        self.assertEqual(provider.collect(coin, _snap(price=0.025), []), {})
+
+        # Step 1: Watched whale1 rotates $100k to fresh wallet 0xchild_a -> auto-enrolled in 2-hop watch!
+        clock.advance(65)
+        client.transfers = [OnChainTransfer("hop1_rot", clock.t - 10, "0xwhale1", "0xchild_a", 4_000_000)]
+        s1 = _snap(price=0.025)
+        sig1 = provider.collect(coin, s1, [])
+        self.assertEqual(sig1["hop2_watched_count"], 1)
+        self.assertEqual(sig1["realized_1h_usd"], 0.0)
+        self.assertAlmostEqual(sig1["redistributed_1h_usd"], 100_000.0)
+
+        # Step 2: Child sends $25k BACK to whale1 -> internal shuffle (no dump), and 0xchild_a is queried by RPC!
+        clock.advance(65)
+        client.transfers.append(OnChainTransfer("hop2_ret", clock.t - 10, "0xchild_a", "0xwhale1", 1_000_000))
+        s2 = _snap(price=0.025)
+        sig2 = provider.collect(coin, s2, [])
+        self.assertIn("0xchild_a", [a.lower() for a in client.last_queried_addresses])
+        self.assertEqual(sig2["realized_1h_usd"], 0.0)
+        self.assertAlmostEqual(sig2["internal_shuffle_1h_usd"], 25_000.0)
+
+        # Step 3: Child dumps $75k into PancakeSwap DEX LP -> MUST be caught as realized outflow!
+        clock.advance(65)
+        client.transfers.append(
+            OnChainTransfer("hop2_dex_dump", clock.t - 5, "0xchild_a", "0xdexpool_pancake", 3_000_000)
+        )
+        s3 = _snap(price=0.025)
+        sig3 = provider.collect(coin, s3, [])
+        self.assertAlmostEqual(sig3["realized_1h_usd"], 75_000.0)
+        self.assertAlmostEqual(sig3["hop2_realized_1h_usd"], 75_000.0)
+        s3.extra_signals["onchain_flow"] = sig3
+        hit = rule.evaluate(s3, [], Layer1Thresholds(), coin)
+        self.assertIsNotNone(hit)
+        assert hit is not None
+        self.assertEqual(hit.rule_name, "onchain_cex_inflow")
+
+        # Step 4: Advance past 72h TTL -> child wallet expires cleanly
+        clock.advance(73 * 3600)
+        s4 = _snap(price=0.025)
+        sig4 = provider.collect(coin, s4, [])
+        self.assertEqual(sig4["hop2_watched_count"], 0)
+
+    def test_holder_cluster_links_direct_and_common_funder_excluding_cex_dex(self) -> None:
+        """Holder cluster graph links direct peer transfers & private funders without merging CEX/DEX users."""
+        holders = [
+            HolderNode("0xa", 12.0, 1_200_000.0, "holder"),
+            HolderNode("0xb", 8.0, 800_000.0, "holder"),
+            HolderNode("0xc", 6.0, 600_000.0, "holder"),
+            HolderNode("0xd", 5.0, 500_000.0, "holder"),
+            HolderNode("0xe", 4.0, 400_000.0, "holder"),
+            HolderNode("0xf", 3.0, 300_000.0, "holder"),
+            HolderNode("0xc882b111a75c0c657fc507c04fbfcd2cc984f071", 15.0, 1_500_000.0, "cex", tag="CEX_Hot_1"),
+            HolderNode("0xdexpool", 5.0, 500_000.0, "dex_lp", tag="PancakeV2"),
+        ]
+        transfers = [
+            # Direct link A -> B (high confidence cluster: 20%)
+            OnChainTransfer("t1", 1000.0, "0xa", "0xb", 5_000_000),
+            # Common private funder -> C and D (medium confidence cluster: 11%)
+            OnChainTransfer("t2", 1010.0, "0xprivate_dist", "0xc", 3_000_000),
+            OnChainTransfer("t3", 1020.0, "0xprivate_dist", "0xd", 2_500_000),
+            # Both E and F withdrew from CEX hot wallet -> MUST NOT be merged!
+            OnChainTransfer("t4", 1030.0, "0xc882b111a75c0c657fc507c04fbfcd2cc984f071", "0xe", 2_000_000),
+            OnChainTransfer("t5", 1040.0, "0xc882b111a75c0c657fc507c04fbfcd2cc984f071", "0xf", 1_500_000),
+        ]
+        rep = build_holder_clusters(
+            symbol="TEST",
+            chain="bsc",
+            contract="0xcontract",
+            price_usd=0.01,
+            total_supply=1_000_000_000,
+            all_holders=holders,
+            transfers=transfers,
+            dex_set={"0xdexpool"},
+        )
+        self.assertEqual(len(rep.clusters), 2)
+        self.assertAlmostEqual(rep.clusters[0].combined_supply_pct, 20.0)
+        self.assertEqual(rep.clusters[0].confidence, "high")
+        self.assertAlmostEqual(rep.clusters[1].combined_supply_pct, 11.0)
+        self.assertEqual(rep.clusters[1].confidence, "medium")
+        self.assertEqual(len(rep.unclustered_holders), 2)
+        self.assertAlmostEqual(rep.clustered_supply_pct, 31.0)
+        self.assertIn("集群 #1", render_cluster_markdown(rep))
+        self.assertIn("<svg", render_cluster_html(rep))
 
 
 if __name__ == "__main__":

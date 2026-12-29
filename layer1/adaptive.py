@@ -162,6 +162,8 @@ class AdaptiveThresholds:
     bar4h_awake_pct: float
     bar15m_move_pct: float
     risk_1m_drop_pct: float
+    price_1m_alert_pct: float
+    oi_1m_alert_pct: float
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -220,10 +222,15 @@ def compute_adaptive_thresholds(
         min_stealth_oi = 1_500_000.0
 
     # 3. Volatility-scaled move thresholds from clamped median 4H ATR%
-    #    At default 5.0% ATR: bar4h_awake=4.5%, bar15m_move=3.0%, risk_1m_drop=2.0%
+    #    At default 5.0% ATR: bar4h_awake=4.5%, bar15m_move=3.0%, risk_1m_drop=2.0%, price_1m_alert=3.0%
     bar4h_awake = round(clamp(atr_clamped * 0.90, 3.5, 9.0), 2)
     bar15m_move = round(clamp(atr_clamped * 0.60, 2.2, 5.5), 2)
     risk_1m_drop = round(clamp(atr_clamped * 0.40, 1.5, 4.0), 2)
+    price_1m_alert = round(clamp(atr_clamped * 0.60, 2.2, 6.0), 2)
+    if oi_usd > 0:
+        oi_1m_alert = round(clamp(5.0 * ((8_000_000.0 / oi_usd) ** 0.25), 3.2, 8.0), 2)
+    else:
+        oi_1m_alert = 5.0
 
     return AdaptiveThresholds(
         fdv_usd=round(fdv_usd, 2),
@@ -243,4 +250,6 @@ def compute_adaptive_thresholds(
         bar4h_awake_pct=bar4h_awake,
         bar15m_move_pct=bar15m_move,
         risk_1m_drop_pct=risk_1m_drop,
+        price_1m_alert_pct=price_1m_alert,
+        oi_1m_alert_pct=oi_1m_alert,
     )

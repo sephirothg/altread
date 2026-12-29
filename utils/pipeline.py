@@ -137,7 +137,7 @@ class MonitorPipeline:
 
         # 3) Async non-blocking handoff (live daemon mode) vs synchronous (tests/--once)
         if self._executor is not None:
-            key = (event.symbol.upper(), (event.priority or "P2").upper())
+            key = (event.symbol.upper(), self.layer3_manager.event_bucket(event)[0])
             with self._lock:
                 if key in self._in_flight:
                     logger.info(

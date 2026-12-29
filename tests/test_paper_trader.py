@@ -263,6 +263,42 @@ class TestPaperTradingSimulator(unittest.TestCase):
             )
             self.assertEqual(sim.on_snapshot(coin, s_fall, ev_sc), [])
 
+    def test_profitable_non_hard_p0_enforces_4h_cooldown_and_cleans_dust(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sim = PaperTradingSimulator(
+                initial_per_coin_usd=50_000.0,
+                initial_cash_usd=600_000.0,
+                state_path=Path(tmp) / "p.json",
+                trade_log_path=None,
+            )
+            coin = CoinConfig(symbol="MEME", binance_symbol="MEMEUSDT")
+            sim.on_snapshot(coin, _snap("MEME", 0.010, ts=T0))
+
+            # Price up +15% -> profitable non-hard P0 trims 85% (leaving ~$8,625)
+            s_hi = _snap("MEME", 0.0115, ts=T0 + timedelta(minutes=20))
+            ev_p0 = TriggerEvent(
+                "MEME",
+                "MEMEUSDT",
+                s_hi,
+                [AnomalyHit("risk_critical", "composite_risk_score", 5.0, 0.0, 5.0, "high", "P0")],
+                priority="P0",
+                extra_context={"risk_assessment": {"tier": "P0", "score": 5, "summary_zh": "test"}},
+            )
+            tr1 = sim.on_snapshot(coin, s_hi, ev_p0)
+            self.assertEqual(len(tr1), 1)
+            self.assertEqual(tr1[0].action, "EXIT")
+            self.assertGreater(sim.positions["MEME"].notional_usd, 7_000.0)
+
+            # 15 minutes later -> inside 4h cooldown -> MUST NOT triple-cut 85% again!
+            s_rep = _snap("MEME", 0.0114, ts=T0 + timedelta(minutes=35))
+            self.assertEqual(sim.on_snapshot(coin, s_rep, ev_p0), [])
+
+            # 5 hours later -> eligible again; 85% of ~$8,550 leaves ~$1,280 (< $2,500 dust floor) -> clean 100% close!
+            s_later = _snap("MEME", 0.0114, ts=T0 + timedelta(hours=5))
+            tr2 = sim.on_snapshot(coin, s_later, ev_p0)
+            self.assertEqual(len(tr2), 1)
+            self.assertEqual(sim.positions["MEME"].qty, 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()

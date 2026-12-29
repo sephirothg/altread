@@ -11,6 +11,7 @@ from collections.abc import Sequence
 
 from config.settings import Layer1Thresholds
 from config.watchlist import CoinConfig
+from layer1.adaptive import compute_adaptive_thresholds
 from layer1.extensions import AnomalyRule
 from utils.models import AnomalyHit, MarketSnapshot
 
@@ -47,7 +48,16 @@ class PriceChangeRule(AnomalyRule):
             return None
         prev = history[-1]
         pct = _pct_change(snapshot.price, prev.price)
-        if pct is None or abs(pct) < thresholds.price_change_pct:
+        adaptive = compute_adaptive_thresholds(snapshot, coin)
+        eff_thr = (
+            adaptive.price_1m_alert_pct
+            if (
+                adaptive.atr_4h_raw_pct is not None
+                and "price_change_pct" not in coin.threshold_overrides
+            )
+            else thresholds.price_change_pct
+        )
+        if pct is None or abs(pct) < eff_thr:
             return None
         direction = "up" if pct > 0 else "down"
         return AnomalyHit(
@@ -55,12 +65,12 @@ class PriceChangeRule(AnomalyRule):
             metric="price_change_pct",
             current_value=round(pct, 3),
             baseline_value=prev.price,
-            threshold=thresholds.price_change_pct,
-            severity=_severity(abs(pct) / max(thresholds.price_change_pct, 1e-6)),
+            threshold=eff_thr,
+            severity=_severity(abs(pct) / max(eff_thr, 1e-6)),
             description=(
                 f"Price moved {direction} {pct:+.2f}% "
                 f"({prev.price:.6g} -> {snapshot.price:.6g}, "
-                f"threshold +/-{thresholds.price_change_pct:.2f}%)"
+                f"threshold +/-{eff_thr:.2f}%)"
             ),
             metadata={"direction": direction, "previous_price": prev.price},
         )
@@ -157,7 +167,17 @@ class OpenInterestSpikeRule(AnomalyRule):
             return None
         prev = history[-1]
         pct = _pct_change(snapshot.open_interest, prev.open_interest)
-        if pct is None or abs(pct) < thresholds.oi_change_pct:
+        adaptive = compute_adaptive_thresholds(snapshot, coin)
+        eff_oi_thr = (
+            adaptive.oi_1m_alert_pct
+            if (
+                adaptive.oi_usd > 0
+                and "oi_change_pct" not in coin.threshold_overrides
+                and abs(thresholds.oi_change_pct - 5.0) < 1e-9
+            )
+            else thresholds.oi_change_pct
+        )
+        if pct is None or abs(pct) < eff_oi_thr:
             return None
 
         direction = "surge" if pct > 0 else "drop"
@@ -166,12 +186,12 @@ class OpenInterestSpikeRule(AnomalyRule):
             metric="oi_change_pct",
             current_value=round(pct, 3),
             baseline_value=prev.open_interest,
-            threshold=thresholds.oi_change_pct,
-            severity=_severity(abs(pct) / max(thresholds.oi_change_pct, 1e-6)),
+            threshold=eff_oi_thr,
+            severity=_severity(abs(pct) / max(eff_oi_thr, 1e-6)),
             description=(
                 f"Open Interest {direction} {pct:+.2f}% "
                 f"({prev.open_interest:,.2f} -> {snapshot.open_interest:,.2f}, "
-                f"threshold +/-{thresholds.oi_change_pct:.2f}%)"
+                f"threshold +/-{eff_oi_thr:.2f}%)"
             ),
             metadata={"direction": direction, "previous_oi": prev.open_interest},
         )
@@ -320,16 +340,17 @@ class SmartMoneyProxyRule(AnomalyRule):
                 )
 
         # Proxy 2: Aggressive taker buy/sell imbalance on meaningful USD volume (fresh crossing).
-        # Strictly requires non-null interval_volume >= min_interval_volume_usd AND either a
-        # real price move (>=0.4%) or heavy volume (>=2x floor) to avoid $0/tiny sideways noise.
+        # Scales minimum 1m volume floor dynamically with OI and 24h average per-minute turnover
+        # so high-volume coins ($300M/day) and low-volume coins ($1M/day) are filtered evenly.
         taker = snapshot.taker_buy_sell_ratio
         prev_taker = prev.taker_buy_sell_ratio
         px_move_pct = abs(_pct_change(snapshot.price, prev.price) or 0.0)
         ivol = snapshot.interval_volume
+        dyn_vol_floor = VolumeSpikeRule.effective_volume_floor(snapshot, thresholds)
         has_sufficient_vol = (
             ivol is not None
-            and ivol >= thresholds.min_interval_volume_usd
-            and (px_move_pct >= 0.4 or ivol >= thresholds.min_interval_volume_usd * 2.0)
+            and ivol >= dyn_vol_floor
+            and (px_move_pct >= 0.4 or ivol >= dyn_vol_floor * 2.0)
         )
         if taker is not None and prev_taker is not None and has_sufficient_vol:
             if prev_taker < thresholds.taker_buy_sell_high <= taker:

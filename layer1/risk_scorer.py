@@ -40,6 +40,7 @@ class RiskAssessment:
     factors: list[RiskFactorHit] = field(default_factory=list)
     dampened_from_p0: bool = False
     note_zh: str = ""
+    trend_supported: bool = False
 
     @property
     def summary_zh(self) -> str:
@@ -51,6 +52,12 @@ class RiskAssessment:
     def to_dict(self) -> dict[str, Any]:
         return {
             "score": self.score,
+            "trend_supported": self.trend_supported,
+            "hard_exit": self.tier == "P0" and (
+                self.score >= 8 or any(f.code in {
+                    "cross_exchange_spot_dump", "cross_exchange_spot_dump_extreme"
+                } for f in self.factors)
+            ),
             "tier": self.tier,
             "factors": [f.to_dict() for f in self.factors],
             "dampened_from_p0": self.dampened_from_p0,
@@ -394,6 +401,21 @@ class RiskScorer:
         else:
             tier = "P2"
 
+        codes = {f.code for f in factors}
+        trend_supported = bool(
+            codes <= {"onchain_realized_24h", "elevated_zone_stall",
+                      "extreme_positive_funding", "elevated_positive_funding"}
+            and isinstance(cx, dict) and cx.get("status") == "normal"
+            and cx.get("effective_premium_pct") is not None
+            and abs(float(cx["effective_premium_pct"])) < 3.5
+            and abs(float(cx.get("worst_major_premium_pct") or 0)) < 6
+            and isinstance(ms, dict) and ms.get("regime_4h") in {"neutral", "bullish"}
+            and ms.get("bar15m_classification") in {"none", "shakeout_recovery"}
+            and (ms["regime_4h"] == "bullish" or ms["bar15m_classification"] == "shakeout_recovery")
+            and isinstance(onchain, dict) and onchain.get("realized_1h_usd") is not None
+            and float(onchain["realized_1h_usd"]) < adaptive.onchain_1h_early_usd
+        )
+
         # Main-wave short-squeeze anti-premature-exit calibration:
         # During a mid-trend squeeze where retail is overwhelmingly short (L/S < 0.70),
         # external spot is aligned (<3.5% premium), and NO structural breakdown/unwind or
@@ -401,7 +423,16 @@ class RiskScorer:
         # alerts at P1 (trailing take-profit watch) rather than firing P0 emergency exit.
         dampened_from_p0 = False
         note_zh = ""
-        if tier == "P0" and snapshot.long_short_ratio is not None and snapshot.long_short_ratio < 0.70:
+        if tier == "P0" and trend_supported and "onchain_realized_24h" in codes:
+            tier = "P1"
+            dampened_from_p0 = True
+            note_zh = "累计风险偏高，短期流出低且外所同步、结构完整，暂按P1观察"
+        elif (
+            tier == "P0" and total_score < 8
+            and snapshot.long_short_ratio is not None and snapshot.long_short_ratio < 0.70
+            and "onchain_cex_inflow" not in codes
+            and (not isinstance(ms, dict) or ms.get("bar15m_classification") != "solid_breakdown")
+        ):
             factor_codes = {f.code for f in factors}
             hard_breakdown_codes = {
                 "oi_unwind_drop",
@@ -433,6 +464,7 @@ class RiskScorer:
 
         return RiskAssessment(
             score=total_score,
+            trend_supported=trend_supported,
             tier=tier,
             factors=factors,
             dampened_from_p0=dampened_from_p0,

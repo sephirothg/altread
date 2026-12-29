@@ -80,9 +80,21 @@ class Layer3AlertManager:
             return f"{sym}:P1", self.config.p1_cooldown_minutes
         return sym, self.config.cooldown_minutes
 
+    def event_bucket(self, event: TriggerEvent) -> tuple[str, int]:
+        key, minutes = self.cooldown_key_and_minutes(event.symbol, event.priority)
+        risk = event.extra_context.get("risk_assessment") or {}
+        if event.priority.upper() == "P0" and risk.get("hard_exit"):
+            key += ":HARD"
+        return key, minutes
+
+    def _record_event(self, key: str) -> None:
+        self.cooldown.record_alert(key)
+        if key.endswith(":P0:HARD"):
+            self.cooldown.record_alert(key.removesuffix(":HARD"))
+
     def is_in_cooldown_for_event(self, event: TriggerEvent) -> tuple[bool, float, int]:
         """Check whether the event's tier bucket is currently in cooldown."""
-        key, cd_min = self.cooldown_key_and_minutes(event.symbol, event.priority)
+        key, cd_min = self.event_bucket(event)
         remaining = self.cooldown.remaining_seconds(key, cooldown_minutes=cd_min)
         return remaining > 0.0, remaining, cd_min
 
@@ -494,12 +506,13 @@ class Layer3AlertManager:
         if isinstance(cx_sig, dict) and cx_sig.get("status") not in (None, "unavailable"):
             lead_v = str(cx_sig.get("lead_venue") or "外所")
             lead_p = cx_sig.get("lead_price")
+            lead_text = f"${float(lead_p):.6g}" if lead_p is not None else "报价缺失"
             eff_p = float(cx_sig.get("effective_premium_pct") or 0.0)
             ext_v = float(cx_sig.get("external_spot_vol_24h_usd") or 0.0)
             bn_tag = "有币安现货" if cx_sig.get("has_binance_spot") else "无币安现货"
             flag = "🚨严重折价" if eff_p >= 8.0 else ("⚠️折价预警" if eff_p >= 4.0 else "基差正常")
             cx_line = (
-                f"▸ 外所现货({bn_tag})：{lead_v} ${float(lead_p):.6g}"
+                f"▸ 外所现货({bn_tag})：{lead_v} {lead_text}"
                 f"｜合约溢价 {eff_p:+.1f}%（{flag}）｜外所24h量 {self._fmt_usd(ext_v)}"
             )
 
@@ -982,7 +995,7 @@ class Layer3AlertManager:
         tier = (event.priority or "P2").upper()
         layer1_passed = event.has_anomalies
         layer2_passed = bool(judgment is not None and judgment.passed)
-        cd_key, cd_min = self.cooldown_key_and_minutes(event.symbol, tier)
+        cd_key, cd_min = self.event_bucket(event)
         remaining = self.cooldown.remaining_seconds(cd_key, cooldown_minutes=cd_min)
         cooldown_active = remaining > 0.0
 
@@ -1082,7 +1095,7 @@ class Layer3AlertManager:
 
         if self.dry_run:
             if self.record_cooldown_in_dry_run:
-                self.cooldown.record_alert(cd_key)
+                self._record_event(cd_key)
             decision = AlertDecision(
                 event_id=event.event_id,
                 symbol=event.symbol,
@@ -1120,7 +1133,7 @@ class Layer3AlertManager:
             metadata=send_meta,
         )
         if result.delivered:
-            self.cooldown.record_alert(cd_key)
+            self._record_event(cd_key)
             decision = AlertDecision(
                 event_id=event.event_id,
                 symbol=event.symbol,

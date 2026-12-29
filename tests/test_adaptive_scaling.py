@@ -26,8 +26,9 @@ from layer1.microstructure import (
     ShortCostBreakoutRule,
     StealthOICompressionRule,
 )
-from layer1.onchain import OnChainAnomalyRule
+from layer1.onchain import DEFAULT_EXCHANGE_ADDRESSES, OnChainAnomalyRule, _is_exchange
 from layer1.risk_scorer import RiskScorer
+from layer1.rules import OpenInterestSpikeRule, PriceChangeRule, SmartMoneyProxyRule
 from layer3.paper_trader import PaperTradingSimulator
 from utils.models import MarketSnapshot
 
@@ -282,6 +283,41 @@ class TestAdaptiveScaling(unittest.TestCase):
         self.assertAlmostEqual(at["fdv_usd"], 8_000_000.0, delta=1.0)
         self.assertEqual(at["onchain_1h_early_usd"], 50_000.0)
         self.assertEqual(at["onchain_1h_severe_usd"], 75_000.0)
+
+    def test_base_rules_adapt_to_atr_oi_volume_and_ton_cex_wallets_recognized(self) -> None:
+        """PriceChangeRule, OpenInterestSpikeRule, SmartMoneyProxyRule scale across 527x vol & TON CEX tags work."""
+        # 1) High-ATR coin (SKYAI 11.2% ATR): +4.0% 1m move is routine noise (ignored), +6.5% fires!
+        sky_coin = CoinConfig(symbol="SKYAI", binance_symbol="SKYAIUSDT")
+        p_rule = PriceChangeRule()
+        s_prev = _snap("SKYAI", price=0.100, oi_usd=20_000_000.0, vol_24h=332_000_000.0, atr_4h_pct=11.2)
+        s_noise = _snap("SKYAI", price=0.104, oi_usd=20_000_000.0, vol_24h=332_000_000.0, atr_4h_pct=11.2)
+        s_real = _snap("SKYAI", price=0.1065, oi_usd=20_000_000.0, vol_24h=332_000_000.0, atr_4h_pct=11.2)
+        self.assertIsNone(p_rule.evaluate(s_noise, [s_prev], Layer1Thresholds(), sky_coin))
+        self.assertIsNotNone(p_rule.evaluate(s_real, [s_prev], Layer1Thresholds(), sky_coin))
+
+        # 2) SmartMoneyProxyRule dynamic volume floor: $100k 1m vol on $332M/day SKYAI is ignored; $800k fires!
+        sm_rule = SmartMoneyProxyRule()
+        s_prev.taker_buy_sell_ratio = 1.1
+        s_taker_low = _snap("SKYAI", price=0.101, oi_usd=20_000_000.0, vol_24h=332_000_000.0, atr_4h_pct=11.2)
+        s_taker_low.taker_buy_sell_ratio = 1.75
+        s_taker_low.interval_volume = 100_000.0
+        self.assertIsNone(sm_rule.evaluate(s_taker_low, [s_prev], Layer1Thresholds(), sky_coin))
+        s_taker_low.interval_volume = 800_000.0
+        self.assertIsNotNone(sm_rule.evaluate(s_taker_low, [s_prev], Layer1Thresholds(), sky_coin))
+
+        # 3) OpenInterestSpikeRule: $20M OI catches +4.3% 1m surge; $1.4M micro-cap ignores +5.5% wobble!
+        oi_rule = OpenInterestSpikeRule()
+        s_oi_mid = _snap("SKYAI", price=0.100, oi_usd=20_860_000.0, vol_24h=332_000_000.0)
+        self.assertIsNotNone(oi_rule.evaluate(s_oi_mid, [s_prev], Layer1Thresholds(), sky_coin))
+        m_coin = _micro_coin()
+        s_m_prev = _snap("STAR", price=0.035, oi_usd=1_400_000.0)
+        s_m_wob = _snap("STAR", price=0.035, oi_usd=1_477_000.0)  # +5.5%
+        self.assertIsNone(oi_rule.evaluate(s_m_wob, [s_m_prev], Layer1Thresholds(), m_coin))
+
+        # 4) Verified TON CEX custody/hot wallets recognized cleanly
+        ton_cex = "0:aff83b4b03bdc45352cee2e228d24155071a9409c2d8bdeb1f6a7f7383dfa2a3"
+        self.assertIn(ton_cex, DEFAULT_EXCHANGE_ADDRESSES)
+        self.assertTrue(_is_exchange(ton_cex, "", set()))
 
 
 if __name__ == "__main__":

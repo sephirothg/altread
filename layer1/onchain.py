@@ -109,6 +109,16 @@ DEFAULT_EXCHANGE_ADDRESSES: dict[str, str] = {
     # HTX
     "0xab5c66752a9e8167967685f1450532fb96d5d24f": "HTX_Hot_1",
     "0x6748f50f686bfbca6fe8ad62b22228b87f31ff2b": "HTX_Hot_2",
+    # TON CEX hot & mega-custody wallets (verified via TonAPI across NOT/HMSTR/CATI)
+    "0:aff83b4b03bdc45352cee2e228d24155071a9409c2d8bdeb1f6a7f7383dfa2a3": "TON_CEX_Custody_1",
+    "0:f8b8635d0786b77f9da660e65fd31d670a675dd4302facba692f46b571eb5360": "TON_CEX_Custody_2",
+    "0:d8e3e2ad5716b0654fd5bdaeca4ce865871f07a348c8d1a87279b613e58b8991": "TON_CEX_Custody_3",
+    "0:fa23c4ec38d7220168911cd89849f64cce105346b6cae235b512673752a8d685": "TON_CEX_Hot_4",
+    "0:42c723528c499ebc9dc0c3d97784137f760398bec02ca53e25ce23f75ee0521a": "TON_CEX_Cold_5",
+    "0:6ce8da34fc8f0ac49da75bd8486a04248d149a1822129d2ea7b220b02069bdcd": "TON_CEX_Hot_6",
+    "0:66a1e72196d64d6faf48fa4b2ea861f67b0484d2d14a59caf701d8c286ce44e5": "OKX_TON_11",
+    "0:d887d0e2d1c4fc4126e71c970d33ab1896940000eae703bb1ab6cecc830777e3": "MEXC_TON_3",
+    "0:c9959a997e1d4e4383d8db37b86d2101ce78dcf1f1b3904d9888fe572ef0efd4": "Bitget_TON_12",
 }
 
 DEFAULT_DEX_POOL_ADDRESSES: set[str] = {
@@ -161,6 +171,16 @@ class _LedgerRecord:
     tx: OnChainTransfer
     seen_price: float
     is_warmup: bool = False
+
+
+@dataclass(slots=True)
+class _Hop2WatchEntry:
+    """Dynamically tracked 2-hop recipient wallet funded by a top holder."""
+
+    address: str
+    parent_addr: str
+    funded_usd: float
+    expires_at: float
 
 
 @dataclass(slots=True)
@@ -246,19 +266,21 @@ class LiveOnChainClient(OnChainClient):
         if c == "ton":
             try:
                 data = self._get_json(
-                    f"https://tonapi.io/v2/jettons/{contract}/holders?limit={max(limit + 6, 16)}"
+                    f"https://tonapi.io/v2/jettons/{contract}/holders?limit={max(limit + 12, 24)}"
                 )
                 for item in data.get("addresses", []):
                     owner = item.get("owner") or {}
                     addr = str(owner.get("address") or "")
+                    low_addr = addr.lower()
                     name = str(owner.get("name") or "").lower()
                     if not addr:
                         continue
                     if any(k in name for k in _DEX_NAME_KEYWORDS):
-                        dex_addrs.add(addr.lower())
+                        dex_addrs.add(low_addr)
                         continue
-                    if any(k in name for k in _CEX_NAME_KEYWORDS):
-                        cex_addrs.add(addr.lower())
+                    if low_addr in DEFAULT_EXCHANGE_ADDRESSES or any(k in name for k in _CEX_NAME_KEYWORDS):
+                        cex_addrs.add(low_addr)
+                        continue
                     if len(watched) < limit:
                         watched.append(addr)
             except Exception as exc:
@@ -485,11 +507,14 @@ def _summarize_window(
     large_pct_floor: float,
     large_usd_floor: float,
     exclude_warmup: bool = False,
+    hop2_set: set[str] | None = None,
 ) -> dict[str, Any]:
     """Classify transfers in ``[cutoff_sec, now]`` into 4 non-overlapping buckets."""
+    hop2_active = hop2_set or set()
     realized_tokens = 0.0
     realized_txs = 0
     realized_senders: set[str] = set()
+    hop2_realized_tokens = 0.0
 
     cex_inflow_tokens = 0.0
     dex_sell_tokens = 0.0
@@ -531,54 +556,77 @@ def _summarize_window(
         to_dex = _is_dex_pool(to, tx.to_label, dex_set)
         from_core = frm in watched_core
         to_core = to in watched_core
+        from_hop2 = frm in hop2_active
 
         eff_price = rec.seen_price if rec.seen_price > 0 else price_now
         usd = tx.amount_tokens * price_now
         pct = (tx.amount_tokens / total_supply * 100.0) if total_supply > 0 else 0.0
+        # For watched top holders (from_core / to_core) and dynamically enrolled 2-hop child
+        # wallets (from_hop2), track ALL outgoing realized cash-outs including small cumulative
+        # ant-moving drips. For unwatched addresses from the contract-wide sweep, NEVER accumulate
+        # routine retail DEX swaps (to_dex) or sub-floor retail transfers into top-holder metrics.
+        is_single_whale_tx = (
+            usd >= large_usd_floor if price_now > 0 else (pct >= large_pct_floor)
+        )
 
         # Strictly mutually exclusive 4-bucket classification
         direction = "other"
-        if from_core and to_core and not to_cex and not to_dex and not from_cex and not from_dex:
-            # Bucket 4: Internal wallet-to-wallet shuffle inside watched set (NEVER false-alarm!)
+        if (
+            (from_core or from_hop2)
+            and to_core
+            and not to_cex
+            and not to_dex
+            and not from_cex
+            and not from_dex
+        ):
+            # Bucket 4: Internal wallet-to-wallet shuffle (or child returning funds to core holder)
             internal_tokens += tx.amount_tokens
             internal_txs += 1
             direction = "internal_shuffle"
         elif (to_cex or to_dex) and not (from_cex or from_dex):
             # Bucket 1: Realized outflow to CEX or DEX LP pool
-            realized_tokens += tx.amount_tokens
-            realized_txs += 1
-            realized_senders.add(frm)
-            if to_cex:
-                cex_inflow_tokens += tx.amount_tokens
-                direction = "to_cex"
-            else:
-                dex_sell_tokens += tx.amount_tokens
-                direction = "to_dex_pool"
-            if eff_price > 0:
-                dist_px_num += tx.amount_tokens * eff_price
-                dist_px_den += tx.amount_tokens
+            # - Watched top holders & active 2-hop child wallets: count both CEX deposits and DEX LP sells
+            # - Unwatched senders: ignore retail/aggregator DEX LP churn; count only whale-sized CEX deposits
+            if from_core or from_hop2 or (to_cex and is_single_whale_tx):
+                realized_tokens += tx.amount_tokens
+                realized_txs += 1
+                realized_senders.add(frm)
+                if from_hop2 and not from_core:
+                    hop2_realized_tokens += tx.amount_tokens
+                if to_cex:
+                    cex_inflow_tokens += tx.amount_tokens
+                    direction = "hop2_to_cex" if (from_hop2 and not from_core) else "to_cex"
+                else:
+                    dex_sell_tokens += tx.amount_tokens
+                    direction = "hop2_to_dex_pool" if (from_hop2 and not from_core) else "to_dex_pool"
+                if eff_price > 0:
+                    dist_px_num += tx.amount_tokens * eff_price
+                    dist_px_den += tx.amount_tokens
         elif (from_cex and not to_cex) or (to_core and not from_core):
-            # Bucket 3: External inflow to watched holders or CEX withdrawal
-            ext_in_tokens += tx.amount_tokens
-            ext_in_txs += 1
-            if from_cex and not to_cex:
-                cex_outflow_tokens += tx.amount_tokens
-                direction = "from_cex"
-            else:
-                direction = "external_inflow"
+            # Bucket 3: External inflow to watched holders or whale-sized CEX withdrawal
+            if to_core or (from_cex and not to_cex and is_single_whale_tx):
+                ext_in_tokens += tx.amount_tokens
+                ext_in_txs += 1
+                if from_cex and not to_cex:
+                    cex_outflow_tokens += tx.amount_tokens
+                    direction = "from_cex"
+                else:
+                    direction = "external_inflow"
         elif not from_cex and not from_dex and not to_cex and not to_dex:
             # Bucket 2: Redistribution / address rotation to external non-watched wallet
-            redist_tokens += tx.amount_tokens
-            redist_txs += 1
-            redist_recips.add(to)
-            fanout_recipients[frm].add(to)
-            fanout_tokens[frm] += tx.amount_tokens
-            direction = "redistribute_new_wallet"
-            if eff_price > 0:
-                dist_px_num += tx.amount_tokens * eff_price
-                dist_px_den += tx.amount_tokens
+            # Require either a watched top-holder sender OR a single whale-sized transfer
+            if from_core or is_single_whale_tx:
+                redist_tokens += tx.amount_tokens
+                redist_txs += 1
+                redist_recips.add(to)
+                fanout_recipients[frm].add(to)
+                fanout_tokens[frm] += tx.amount_tokens
+                direction = "redistribute_new_wallet"
+                if eff_price > 0:
+                    dist_px_num += tx.amount_tokens * eff_price
+                    dist_px_den += tx.amount_tokens
 
-        if direction != "internal_shuffle" and (pct >= large_pct_floor or usd >= large_usd_floor):
+        if direction not in ("internal_shuffle", "other") and is_single_whale_tx:
             large_transfers.append(
                 {
                     "tx_id": tx.tx_id,
@@ -622,6 +670,7 @@ def _summarize_window(
         "realized_tokens": round(realized_tokens, 2),
         "realized_pct": _pct(realized_tokens),
         "realized_usd": round(realized_tokens * price_now, 2),
+        "hop2_realized_usd": round(hop2_realized_tokens * price_now, 2),
         "realized_tx_count": realized_txs,
         "realized_sender_count": len(realized_senders),
         "cex_inflow_tokens": round(cex_inflow_tokens, 2),
@@ -674,6 +723,10 @@ class OnChainSignalProvider(SignalProvider):
         self._discovery_cache: dict[str, tuple[float, HolderDiscoveryResult]] = {}
         self._ledger: dict[str, dict[str, _LedgerRecord]] = {}
         self._last_summary: dict[str, dict[str, Any]] = {}
+        # Dynamic 2-hop child wallet watch table: symbol -> {lower_addr: _Hop2WatchEntry}
+        self._hop2_watched: dict[str, dict[str, _Hop2WatchEntry]] = {}
+        self._hop2_ttl_seconds: float = 72 * 3600.0
+        self._hop2_max_per_coin: int = 8
 
     @property
     def name(self) -> str:
@@ -714,6 +767,77 @@ class OnChainSignalProvider(SignalProvider):
         limit = max(len(explicit), self.config.top_holders_limit)
         return merged[:limit], extra_cex, extra_dex
 
+    def _active_hop2(self, symbol: str, now: float) -> dict[str, _Hop2WatchEntry]:
+        """Return non-expired 2-hop child wallets for ``symbol`` (pruning expired entries)."""
+        bucket = self._hop2_watched.get(symbol)
+        if not bucket:
+            return {}
+        active = {k: v for k, v in bucket.items() if v.expires_at > now}
+        self._hop2_watched[symbol] = active
+        return active
+
+    def _enroll_hop2_children(
+        self,
+        *,
+        symbol: str,
+        records: Sequence[_LedgerRecord],
+        watched_core: set[str],
+        cex_set: set[str],
+        dex_set: set[str],
+        price_now: float,
+        total_supply: float,
+        now: float,
+    ) -> dict[str, _Hop2WatchEntry]:
+        """Auto-enroll external non-CEX/non-DEX recipients funded by watched top holders for 72h."""
+        active = self._active_hop2(symbol, now)
+        cutoff_24h = now - 24 * 3600.0
+        child_tokens: dict[str, float] = defaultdict(float)
+        child_parent: dict[str, str] = {}
+        child_orig_addr: dict[str, str] = {}
+        child_latest_ts: dict[str, float] = {}
+
+        for rec in records:
+            tx = rec.tx
+            if tx.timestamp_sec < cutoff_24h or tx.amount_tokens <= 0:
+                continue
+            frm = tx.from_addr.lower()
+            to = tx.to_addr.lower()
+            if frm not in watched_core or to in watched_core or frm == to:
+                continue
+            if to in _DEAD_ADDRESSES or _is_exchange(to, tx.to_label, cex_set) or _is_dex_pool(to, tx.to_label, dex_set):
+                continue
+            child_tokens[to] += tx.amount_tokens
+            child_parent[to] = frm
+            child_orig_addr[to] = tx.to_addr
+            if tx.timestamp_sec > child_latest_ts.get(to, 0.0):
+                child_latest_ts[to] = tx.timestamp_sec
+
+        floor_usd = self.config.large_transfer_usd_floor
+        floor_pct = self.config.large_transfer_supply_pct
+        for to_low, tok in child_tokens.items():
+            usd = tok * price_now if price_now > 0 else 0.0
+            pct = (tok / total_supply * 100.0) if total_supply > 0 else 0.0
+            qualified = (usd >= floor_usd) if price_now > 0 else (pct >= floor_pct)
+            if not qualified:
+                continue
+            expires = child_latest_ts.get(to_low, now) + self._hop2_ttl_seconds
+            if expires <= now:
+                continue
+            prev = active.get(to_low)
+            if prev is None or usd > prev.funded_usd or expires > prev.expires_at:
+                active[to_low] = _Hop2WatchEntry(
+                    address=child_orig_addr.get(to_low, to_low),
+                    parent_addr=child_parent[to_low],
+                    funded_usd=round(max(usd, prev.funded_usd if prev else 0.0), 2),
+                    expires_at=max(expires, prev.expires_at if prev else 0.0),
+                )
+
+        if len(active) > self._hop2_max_per_coin:
+            ranked = sorted(active.items(), key=lambda kv: (kv[1].funded_usd, kv[1].expires_at), reverse=True)
+            active = dict(ranked[: self._hop2_max_per_coin])
+        self._hop2_watched[symbol] = active
+        return active
+
     def _build_payload(
         self,
         *,
@@ -736,6 +860,17 @@ class OnChainSignalProvider(SignalProvider):
             and a.lower() not in dex_set
             and a.lower() not in DEFAULT_DEX_POOL_ADDRESSES
         }
+        active_hop2 = self._enroll_hop2_children(
+            symbol=symbol,
+            records=records,
+            watched_core=watched_core,
+            cex_set=cex_set,
+            dex_set=dex_set,
+            price_now=price,
+            total_supply=total_supply,
+            now=now,
+        )
+        hop2_set = set(active_hop2.keys())
 
         # Alert-eligible 1h rolling window (excludes stale pre-startup warmup txs)
         win_1h_live = _summarize_window(
@@ -749,6 +884,7 @@ class OnChainSignalProvider(SignalProvider):
             large_pct_floor=self.config.large_transfer_supply_pct,
             large_usd_floor=self.config.large_transfer_usd_floor,
             exclude_warmup=True,
+            hop2_set=hop2_set,
         )
         # Complete 1h & 24h display/cumulative summaries (include warmup history for full context)
         win_1h_all = _summarize_window(
@@ -762,6 +898,7 @@ class OnChainSignalProvider(SignalProvider):
             large_pct_floor=self.config.large_transfer_supply_pct,
             large_usd_floor=self.config.large_transfer_usd_floor,
             exclude_warmup=False,
+            hop2_set=hop2_set,
         )
         win_24h = _summarize_window(
             records,
@@ -774,6 +911,7 @@ class OnChainSignalProvider(SignalProvider):
             large_pct_floor=self.config.large_transfer_supply_pct,
             large_usd_floor=self.config.large_transfer_usd_floor,
             exclude_warmup=False,
+            hop2_set=hop2_set,
         )
         win_24h_live = _summarize_window(
             records,
@@ -786,6 +924,7 @@ class OnChainSignalProvider(SignalProvider):
             large_pct_floor=self.config.large_transfer_supply_pct,
             large_usd_floor=self.config.large_transfer_usd_floor,
             exclude_warmup=True,
+            hop2_set=hop2_set,
         )
 
         # Plain-Chinese 1h status badge & takeaway
@@ -816,6 +955,7 @@ class OnChainSignalProvider(SignalProvider):
             "is_fresh_poll": is_fresh_poll,
             "new_tx_count": new_tx_count,
             "watched_count": len(watched),
+            "hop2_watched_count": len(hop2_set),
             "total_supply": total_supply,
             "fdv_usd": fdv_usd,
             "status_1h": status_1h,
@@ -823,6 +963,7 @@ class OnChainSignalProvider(SignalProvider):
             # Realized (CEX + DEX LP) — backwards compatible keys + new realized_* keys
             "realized_1h_usd": win_1h_live["realized_usd"],
             "realized_1h_pct": win_1h_live["realized_pct"],
+            "hop2_realized_1h_usd": win_1h_live["hop2_realized_usd"],
             "cex_inflow_tokens": win_1h_live["realized_tokens"],
             "cex_inflow_pct": win_1h_live["realized_pct"],
             "cex_inflow_usd": win_1h_live["realized_usd"],
@@ -849,6 +990,7 @@ class OnChainSignalProvider(SignalProvider):
             # Rolling 24h cumulative (ant-moving protection + dashboard display)
             "realized_24h_live_usd": win_24h_live["realized_usd"],
             "realized_24h_live_pct": win_24h_live["realized_pct"],
+            "hop2_realized_24h_live_usd": win_24h_live["hop2_realized_usd"],
             "redistributed_24h_live_usd": win_24h_live["redistributed_usd"],
             "external_inflow_24h_live_usd": win_24h_live["external_inflow_usd"],
             "window_1h": win_1h_all,
@@ -894,10 +1036,20 @@ class OnChainSignalProvider(SignalProvider):
         if not watched:
             return {}
 
+        # Include active 2-hop dynamically enrolled child wallets in the RPC sweep
+        active_hop2 = self._active_hop2(coin.symbol, now)
+        query_addrs = list(watched)
+        seen_q = {a.lower() for a in query_addrs}
+        for entry in active_hop2.values():
+            low = entry.address.lower()
+            if low not in seen_q:
+                seen_q.add(low)
+                query_addrs.append(entry.address)
+
         transfers = self.client.fetch_recent_transfers(
             chain,
             contract,
-            watched,
+            query_addrs,
             limit_per_address=30,
         )
 
