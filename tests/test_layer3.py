@@ -308,14 +308,14 @@ class TestLayer3(unittest.TestCase):
         )
         caption, _ = mgr.format_plain_caption(ev, j)
         self.assertLessEqual(len(caption), 1024)
+        self.assertEqual(len(caption.splitlines()), 6)
+        self.assertIn("🚨【清仓/避险】IDOL", caption)
         self.assertIn("📦 24h总出货：", caption)
         self.assertIn("链上已变现 24.50万U / 1,850万枚(0.39%供应)[含2跳5.00万U]", caption)
         self.assertIn("换地址(未变现) 6.20万U", caption)
         self.assertIn("合约主卖 1,820万U(净-215万U)", caption)
-        self.assertIn("🧠 结论：核心结论：链上24h持续变现出货且合约净卖压大，注意减仓风控。", caption)
-        # Verify 24h outflow line appears right after trigger line and before conclusion
-        self.assertLess(caption.index("⚡ 触发数值："), caption.index("📦 24h总出货："))
-        self.assertLess(caption.index("📦 24h总出货："), caption.index("🧠 结论："))
+        self.assertIn("⛔ 失效线：", caption)
+        self.assertLess(caption.index("📦 24h总出货："), caption.index("⛔ 失效线："))
 
         # format_snapshot_report must show BOTH 1h AND 24h even when 1h is active
         full_msg = mgr.format_alert_message(ev, j)
@@ -363,6 +363,68 @@ class TestLayer3(unittest.TestCase):
             risk = {"score": 5, "tier": "P0", "factors": [{"code": code, "points": 2}]}
             hl = _detect_highlights(ev.anomalies, ev.snapshot, risk)
             self.assertIn("onchain", hl, f"Expected onchain highlight for risk code {code}")
+
+    def test_3s_minimalist_templates_launch_risk_separation_and_card_nowrap(self) -> None:
+        from layer3.card_renderer import build_alert_card_html
+
+        mgr = Layer3AlertManager(Layer3Config(quiet_hours_enabled=False, decision_log_path=None), dry_run=True)
+
+        # Launch alert with priority="P1" and low risk score=1 must NEVER show conflicting P1 risk label!
+        ev_l = _event("CATI")
+        ev_l.priority = "P1"
+        ev_l.anomalies = [
+            AnomalyHit("launch_ignition", "launch_confidence_pct", 88.0, 0.0, 85.0, "high", "主升点火")
+        ]
+        ev_l.extra_context["risk_assessment"] = {"score": 1, "tier": "P2", "summary_zh": "微弱扰动"}
+        ev_l.extra_context["launch_assessment"] = {
+            "stage": "IGNITION",
+            "stage_label_zh": "主升确认·逼空点火（置信度88%）",
+            "confidence_pct": 88,
+            "score": 88,
+            "should_alert": True,
+            "summary_zh": "打破7日沉寂放量突破 + 真实资金持仓扩容",
+            "entry_plan": {
+                "buy_zone_low": 0.058,
+                "buy_zone_high": 0.060,
+                "deep_retest_price": 0.055,
+                "invalidation_price": 0.052,
+                "stop_loss_pct": -11.9,
+                "position_sizing_zh": "无杠杆现货分批回踩建仓",
+            },
+        }
+        ev_l.snapshot.extra_signals["launch_assessment"] = ev_l.extra_context["launch_assessment"]
+        ev_l.snapshot.extra_signals["microstructure"] = {
+            "regime_4h": "bullish",
+            "bar4h_change_pct": 8.1,
+            "bar4h_vol_mult_7d": 3.6,
+            "low_7d": 0.052,
+            "oi_change_12h_pct": 14.2,
+            "ls_change_4h_pct": -12.0,
+            "taker_sell_24h_usd": 12_500_000.0,
+            "taker_net_24h_usd": -5_760_000.0,
+            "taker_sell_share_24h_pct": 54.8,
+        }
+        j_l = Layer2Judgment(ev_l.event_id, "CATI", True, "放量增仓首枪起爆", "bullish", 0.90)
+
+        cap_l, _ = mgr.format_plain_caption(ev_l, j_l)
+        self.assertEqual(len(cap_l.splitlines()), 6)
+        self.assertIn("🚀【现货分批上车】CATI", cap_l)
+        self.assertIn("置信度 88%", cap_l)
+        self.assertIn("📦 24h总出货：", cap_l)
+        self.assertIn("🎯 1x现货计划：", cap_l)
+        self.assertNotIn("风险等级", cap_l)
+        self.assertNotIn("爆仓", cap_l)
+        self.assertNotIn("Qty按枚数假设", cap_l)
+
+        # Detailed report & HTML card also suppress conflicting low-score risk block on Launch alerts
+        full_l = mgr.format_alert_message(ev_l, j_l)
+        self.assertNotIn("▸ 风险等级：P1", full_l)
+        html_l, _ = build_alert_card_html(
+            "CATI", ev_l.snapshot, anomalies=ev_l.anomalies, risk=ev_l.extra_context["risk_assessment"], tier="P1"
+        )
+        self.assertNotIn("多维风险评估", html_l)
+        self.assertIn("kv-row kv-compact", html_l)
+        self.assertIn("v v-nowrap", html_l)
 
 
 if __name__ == "__main__":

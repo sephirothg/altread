@@ -357,8 +357,8 @@ class TestQuietHoursAndTierCooldowns(unittest.TestCase):
         self.assertEqual(out_p0.decision.priority, "P0")
         self.assertEqual(l2.calls, 0)  # P0 fast-path bypassed L2
         self.assertEqual(len(channel.sent), 1)
-        self.assertIn("【🚨 CATI 高危·疑似派发砸盘】", channel.sent[0][1])
-        self.assertIn("▸ 风险等级：P0（综合风险分 6）", channel.sent[0][1])
+        self.assertIn("🚨【清仓/避险】CATI", channel.sent[0][1])
+        self.assertIn("3/3 维共振", channel.sent[0][1])
 
         # Advance 6 hours to 09:00 BJ (01:00 UTC) -> P2 resumes normal push
         clock.advance(minutes=360)
@@ -402,7 +402,7 @@ class TestQuietHoursAndTierCooldowns(unittest.TestCase):
         out_p1 = pipeline.handle_trigger(_event_with_tier("LAB", "P1", score=4))
         self.assertTrue(out_p1.decision.alert_sent)
         self.assertEqual(l2.calls, 2)
-        self.assertIn("【⚠️ LAB 拐点警惕·", channel.sent[-1][1])
+        self.assertIn("⚠️【警惕/收紧止损】LAB", channel.sent[-1][1])
 
         # 14:10 -> second P1 suppressed by 15m P1 cooldown
         clock.advance(minutes=5)
@@ -415,7 +415,7 @@ class TestQuietHoursAndTierCooldowns(unittest.TestCase):
         out_p0 = pipeline.handle_trigger(_event_with_tier("LAB", "P0", score=7))
         self.assertTrue(out_p0.decision.alert_sent)
         self.assertEqual(l2.calls, 2)  # fast-path did not increment L2 calls
-        self.assertIn("【🚨 LAB 高危·疑似派发砸盘】", channel.sent[-1][1])
+        self.assertIn("🚨【清仓/避险】LAB", channel.sent[-1][1])
 
         # 14:15 -> second P0 suppressed by 10m P0 cooldown
         clock.advance(minutes=5)

@@ -281,8 +281,8 @@ class TestMicrostructureSignals(unittest.TestCase):
             ev,
             Layer2Judgment(event_id=ev.event_id, symbol="NOT", passed=True, reason="放量打穿空头成本线，逼空启动。", sentiment="bullish", confidence=0.85),
         )
-        self.assertIn("【🚀 NOT 启动点火·打穿空头成本线】", caption)
-        self.assertIn("👀 重点关注：", caption)
+        self.assertIn("🚀【突破观察】NOT", caption)
+        self.assertIn("👀 关注：", caption)
         self.assertTrue(any("打穿空头巨鲸均价" in t for t in tags))
 
     def test_24h_taker_sell_aggregation_from_1h_klines_and_provider_injection(self) -> None:

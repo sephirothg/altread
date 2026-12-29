@@ -445,8 +445,9 @@ class TestTierCSlimmingControls(unittest.TestCase):
         self.assertEqual(sent_meta.get("delivery_mode"), "text_only")
         self.assertNotIn("card_image_path", sent_meta)
         self.assertIn("📦 24h总出货：", sent_text)
-        self.assertIn("🧠 结论：", sent_text)
-        self.assertIn("📊 核心盘口：", sent_text)
+        self.assertIn("⚠️【警惕/收紧止损】IDOL", sent_text)
+        self.assertIn("🛡️ 防守线：", sent_text)
+        self.assertEqual(len(sent_text.splitlines()), 6)
 
         # All mode: every tier renders cards
         mgr_all = Layer3AlertManager(

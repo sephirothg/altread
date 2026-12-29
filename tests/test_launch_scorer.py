@@ -513,7 +513,7 @@ class TestLaunchScorerAndOptimizations(unittest.TestCase):
             ev = TriggerEvent("FOLKS", "FOLKSUSDT", snap, [hit], priority="P2", extra_context={"risk_assessment": risk_p2})
             jud = Layer2Judgment(ev.event_id, "FOLKS", True, "正资费偏高注意洗多", "bearish", 0.8)
             caption, _ = mgr.format_plain_caption(ev, jud)
-            self.assertIn("⚡ 触发数值：资金费率 +0.0605%", caption)
+            self.assertIn("1. 触发数值：资金费率 +0.0605%", caption)
 
         # 4) Verify short_cost_breakout highlights whale_short + short_cost row
         sc_hit = AnomalyHit(

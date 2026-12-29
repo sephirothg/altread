@@ -123,10 +123,10 @@ class TestCycleStageAndMilestones(unittest.TestCase):
             ev,
             Layer2Judgment(event_id=ev.event_id, symbol="CATI", passed=True, reason="触及3倍第一大浪目标区。", sentiment="bullish", confidence=0.8),
         )
-        self.assertIn("【🎯 CATI 触达阶段目标区】", caption)
-        self.assertIn("📍 当前阶段：", caption)
-        self.assertIn("🧭 大资金动向：", caption)
-        self.assertIn("🔮 接下来大概率：", caption)
+        self.assertIn("🎯【阶段目标】CATI", caption)
+        self.assertIn("触达3x 第一大浪目标区", caption)
+        self.assertIn("📦 24h总出货：", caption)
+        self.assertEqual(len(caption.splitlines()), 6)
 
     def test_quantified_capital_flow_and_no_overstated_breakout_on_not_folks_4(self) -> None:
         # 1) NOT-like: negative funding -0.074%, but long whales trapped (-16%) & shorts 2.15x larger -> negative_funding_watch

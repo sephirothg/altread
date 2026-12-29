@@ -403,16 +403,19 @@ def build_alert_card_html(
             f'<span class="trig-pill">⚡ {html.escape(t)}</span>' for t in trigger_tags[:4]
         )
 
-    # Optional risk / onchain alert strip
+    # Optional risk / onchain alert strip (never show low-score risk banner on Launch cards!)
     risk_score = int(risk.get("score") or 0)
     risk_summary = str(risk.get("summary_zh") or "").strip()
+    is_launch_card = bool(rules_set & {"launch_pre_liftoff", "launch_ignition"}) and tier_u != "P0"
     risk_banner_html = ""
     extra_height = 0
-    if risk_score > 0 and risk_summary:
+    if risk_score > 0 and risk_summary and not (is_launch_card and risk_score < 3):
         rb_cls = "banner-red" if tier_u == "P0" else "banner-amber"
+        res_dims = risk.get("resonance_dims")
+        dim_tag = f"{res_dims}/3 维共振 · " if isinstance(res_dims, int) and res_dims > 0 else ""
         risk_banner_html = f"""
         <div class="alert-banner {rb_cls}">
-          <div class="banner-title">🛡️ 多维风险评估：{html.escape(tier_u)}（综合风险分 {risk_score}）</div>
+          <div class="banner-title">🛡️ 多维风险评估：{html.escape(tier_u)}（{html.escape(dim_tag)}综合风险分 {risk_score}）</div>
           <div class="banner-body">{html.escape(risk_summary)}</div>
         </div>
         """
@@ -809,8 +812,12 @@ def build_alert_card_html(
     white-space: nowrap;
   }}
   .kv-row:last-child {{ border-bottom: none; }}
+  .kv-compact {{ gap: 6px; }}
+  .kv-compact .k {{ font-size: 12px; }}
+  .kv-compact .v {{ font-size: 12px; white-space: nowrap; }}
   .k {{ color: #8da2c4; white-space: nowrap; flex-shrink: 0; }}
   .v {{ color: #f1f5f9; font-weight: 700; text-align: right; }}
+  .v-nowrap {{ white-space: nowrap; }}
   .pos {{ color: #34d399 !important; }}
   .neg {{ color: #f87171 !important; }}
   .amber {{ color: #fbbf24 !important; }}
@@ -898,7 +905,7 @@ def build_alert_card_html(
       </div>
       <div class="{_row_cls('sm_1h')}"><span class="k">{_row_mark('sm_1h')}聪明钱 1h 净流</span><span class="v {n1h_cls}">{_fmt_usd(snap.smart_money_net_1h_usd, signed=True)}</span></div>
       <div class="kv-row"><span class="k">聪明钱 24h 净流</span><span class="v {n24_cls}">{_fmt_usd(snap.smart_money_net_24h_usd, signed=True)}</span></div>
-      <div class="kv-row"><span class="k">合约 24h 主卖 / 净流</span><span class="v">{ts24_str} ｜ <span class="{tn24_cls}">{tn24_str}</span></span></div>
+      <div class="kv-row kv-compact"><span class="k">合约 24h 主卖 / 净流</span><span class="v v-nowrap">{ts24_str} ｜ <span class="{tn24_cls}">{tn24_str}</span></span></div>
       <div class="{_row_cls('taker')}"><span class="k">{_row_mark('taker')}主动买卖比 (Taker)</span><span class="v {taker_cls}">{taker_str}</span></div>
       <div class="{_row_cls('ls_ratio')}"><span class="k">{_row_mark('ls_ratio')}大户持仓比 vs 散户比</span><span class="v">{top_pos_str} vs {retail_str}</span></div>
     </div>
