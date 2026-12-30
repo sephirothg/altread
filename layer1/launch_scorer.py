@@ -251,6 +251,7 @@ class LaunchScorer:
     ) -> LaunchAssessment:
         """Compute 0-100% launch confidence, alert gate, and 1x-spot entry plan."""
         prof = profile or DEFAULT_PROFILE
+        is_default_prof = prof.name == "default"
         ms = snapshot.extra_signals.get("microstructure")
         ms = ms if isinstance(ms, dict) else {}
         cx = snapshot.extra_signals.get("cross_exchange_spot")
@@ -349,10 +350,16 @@ class LaunchScorer:
         bar15m_cls = str(ms.get("bar15m_classification") or "none")
 
         ls = snapshot.long_short_ratio
+        # Strict default isolation: when prof.name == "default", never backfill top_ls
+        # from ms["tls_now"] so snapshots with missing top-level TLS stay 100% identical to 984a6cd.
         top_ls = (
             snapshot.top_trader_long_short_ratio
-            if snapshot.top_trader_long_short_ratio is not None
-            else _sf(ms.get("tls_now"))
+            if is_default_prof
+            else (
+                snapshot.top_trader_long_short_ratio
+                if snapshot.top_trader_long_short_ratio is not None
+                else _sf(ms.get("tls_now"))
+            )
         )
         fr = snapshot.funding_rate
         whale_retail_spread = (

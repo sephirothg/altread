@@ -126,6 +126,7 @@ class RiskScorer:
         profile: MicrostructureProfile | None = None,
     ) -> RiskAssessment:
         prof = profile or DEFAULT_PROFILE
+        is_default_prof = prof.name == "default"
         factors: list[RiskFactorHit] = []
         prev = history[-1] if history else None
         oldest = history[0] if history else None
@@ -193,10 +194,13 @@ class RiskScorer:
         )
         cx_warn_discount = bool(cx_valid and eff_prem >= 4.0)
 
-        # Extract native OI, positioning, funding, & 1h on-chain early
+        # Extract native OI, positioning, funding, & 1h on-chain early.
+        # Strict default isolation: when prof.name == "default", never read any v3.1.1
+        # backfill or aligned fields so default stays 100% identical to 984a6cd.
         oi_24h = _sf(ms.get("oi_change_24h_pct"))
         oi_48h = _sf(ms.get("oi_change_48h_pct"))
-        oi_72h = _sf(ms.get("oi_change_72h_pct"))
+        oi_24h_native = None if is_default_prof else _sf(ms.get("oi_change_24h_native_pct"))
+        oi_72h_native = None if is_default_prof else _sf(ms.get("oi_change_72h_native_pct"))
         ls_24h = _sf(ms.get("ls_change_24h_pct"))
         ls_48h = _sf(ms.get("ls_change_48h_pct"))
         max_ls_12h = _sf(ms.get("max_ls_surge_12h_pct"))
@@ -205,11 +209,33 @@ class RiskScorer:
         gls_crossed_1_12h = bool(ms.get("gls_crossed_1_recent_12h"))
         tls_now = (
             snapshot.top_trader_long_short_ratio
-            if snapshot.top_trader_long_short_ratio is not None
-            else _sf(ms.get("tls_now"))
+            if is_default_prof
+            else (
+                snapshot.top_trader_long_short_ratio
+                if snapshot.top_trader_long_short_ratio is not None
+                else _sf(ms.get("tls_now"))
+            )
         )
         tls_24h = _sf(ms.get("tls_change_24h_pct"))
         tls_48h = _sf(ms.get("tls_change_48h_pct"))
+        tls_24h_shield = (
+            None
+            if is_default_prof
+            else (
+                _sf(ms.get("tls_change_24h_aligned_pct"))
+                if ms.get("tls_change_24h_aligned_pct") is not None
+                else tls_24h
+            )
+        )
+        tls_48h_shield = (
+            None
+            if is_default_prof
+            else (
+                _sf(ms.get("tls_change_48h_aligned_pct"))
+                if ms.get("tls_change_48h_aligned_pct") is not None
+                else tls_48h
+            )
+        )
         fr_now = snapshot.funding_rate
 
         gls_surge_candidates = [v for v in (ls_24h, ls_48h, max_ls_12h) if v is not None]
@@ -301,10 +327,10 @@ class RiskScorer:
                 and max_gls_surge >= 25.0
             )
         )
+        # Fail-closed: missing TLS (tls_now is None) must NEVER be treated as "whales not defending".
         whales_not_defending_guillotine = bool(
-            tls_now is None
-            or tls_now < 1.35
-            or (gls_now is not None and tls_now < gls_now)
+            tls_now is not None
+            and (tls_now < 1.35 or (gls_now is not None and tls_now < gls_now))
         )
         guillotine_oi_surge = bool(
             prof.enable_guillotine_fast_track
@@ -471,11 +497,14 @@ class RiskScorer:
                 and gls_prev_24h < 1.0 <= gls_now
             )
         )
+        # Fail-closed 72h native-coin OI unwind: requires strictly native-coin 72h AND 24h
+        # values to be non-null (never mixes USD notional fallback and never passes on missing 24h).
         has_oi_72h_unwind = bool(
             prof.enable_oi_72h_unwind
-            and oi_72h is not None
-            and oi_72h <= prof.oi_72h_unwind_threshold_pct
-            and (oi_24h is None or oi_24h <= -6.0)
+            and oi_72h_native is not None
+            and oi_72h_native <= prof.oi_72h_unwind_threshold_pct
+            and oi_24h_native is not None
+            and oi_24h_native <= -6.0
         )
         heavy_unwind_with_break = bool(
             (two_4h_e20 or two_4h_e50)
@@ -516,7 +545,7 @@ class RiskScorer:
                 det = f"Retail GLS crossed above 1.0 ({prev_s}{now_s})"
             else:
                 lbl = f"高位散户拥挤套牢(GLS={gls_now:.2f})+72h持续撤仓"
-                det = f"Crowded retail GLS={gls_now:.2f} during 72h native OI unwind ({oi_72h:+.1f}%)"
+                det = f"Crowded retail GLS={gls_now:.2f} during 72h native OI unwind ({oi_72h_native:+.1f}%)"
             factors.append(
                 RiskFactorHit(
                     code="retail_gls_surge_handoff",
@@ -575,15 +604,15 @@ class RiskScorer:
                     dimension="capital",
                 )
             )
-        # 3B-ext) Profile-gated 72h native-coin OI unwind (<= -22% with active 24h drop)
+        # 3B-ext) Profile-gated 72h native-coin OI unwind (<= -22% with active native 24h <= -6%)
         elif has_oi_72h_unwind:
             dim_capital = True
             factors.append(
                 RiskFactorHit(
                     code="oi_native_72h_unwind",
                     points=2,
-                    label_zh=f"72h币本位持仓持续撤离({oi_72h:+.1f}%)",
-                    detail=f"72h native-coin OI contracted {oi_72h:+.2f}% (24h={oi_24h})",
+                    label_zh=f"72h币本位持仓持续撤离({oi_72h_native:+.1f}%)",
+                    detail=f"72h native-coin OI contracted {oi_72h_native:+.2f}% (24h_native={oi_24h_native:+.2f}%)",
                     dimension="capital",
                 )
             )
@@ -833,8 +862,8 @@ class RiskScorer:
             and oi_24h is not None
             and gls_now is not None
             and tls_now is not None
-            and tls_24h is not None
-            and tls_48h is not None
+            and tls_24h_shield is not None
+            and tls_48h_shield is not None
         )
         if (
             prof.enable_washout_immunity_shield
@@ -852,8 +881,8 @@ class RiskScorer:
             and oi_24h > -20.0
             and tls_now >= 1.45
             and (tls_now - gls_now) >= 0.40
-            and tls_24h > -10.0
-            and tls_48h > -12.0
+            and tls_24h_shield > -10.0
+            and tls_48h_shield > -12.0
         ):
             tier = "P1"
             dampened_from_p0 = True

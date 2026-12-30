@@ -1,10 +1,10 @@
-"""Neutral quantitative microstructure profiles and local private mapping loader.
+"""Neutral quantitative microstructure profiles and hardened local mapping resolver.
 
 All built-in templates describe objective, general market microstructure regimes
 (open-interest dynamics, volatility compression, positioning spread, and drawdown
 structure). Symbol-to-profile assignments live exclusively in an untracked local
-file (``config/profiles.local.json``); when absent or unmapped, every symbol falls
-back cleanly to ``default`` (exact v2.2b baseline behavior).
+file (``<repo_root>/config/profiles.local.json``); when absent, invalid, or unmapped,
+every symbol falls back atomically to ``default`` (100% exact v2.2b behavior).
 """
 
 from __future__ import annotations
@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import logging
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -19,7 +20,9 @@ from config.watchlist import CoinConfig
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_LOCAL_PROFILES_PATH = Path("config/profiles.local.json")
+# Anchored strictly to repository root so resolution never depends on process CWD.
+REPO_ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_LOCAL_PROFILES_PATH = REPO_ROOT / "config" / "profiles.local.json"
 
 
 @dataclass(frozen=True, slots=True)
@@ -39,13 +42,38 @@ class MicrostructureProfile:
     enable_oi_72h_unwind: bool = False
     oi_72h_unwind_threshold_pct: float = -22.0
 
-    # LaunchScorer (entry engine) parameters
+    # LaunchScorer & Detector (entry engine) parameters
     enable_whale_short_trap_veto: bool = False
     enable_retail_crowding_veto: bool = False
     enable_coiled_box_support: bool = False
     max_single_bar_chg_pct: float = 22.0
     climax_vol_chase_mult_7d: float | None = None
     climax_vol_chase_min_low_7d_mult: float = 1.12
+    chase_suppression_cooldown_hours: float = 0.0
+
+
+@dataclass(frozen=True, slots=True)
+class ScheduledProfileRule:
+    """Causal time-effective profile rule for a single real symbol key."""
+
+    default_profile: str
+    transitions: tuple[tuple[datetime, str], ...] = ()
+
+    def resolve_at(self, as_of: datetime | None) -> str:
+        if not self.transitions:
+            return self.default_profile
+        ref_dt = as_of if as_of is not None else datetime.now(timezone.utc)
+        if ref_dt.tzinfo is None:
+            ref_dt = ref_dt.replace(tzinfo=timezone.utc)
+        else:
+            ref_dt = ref_dt.astimezone(timezone.utc)
+        chosen = self.default_profile
+        for eff_dt, prof_name in self.transitions:
+            if ref_dt >= eff_dt:
+                chosen = prof_name
+            else:
+                break
+        return chosen
 
 
 DEFAULT_PROFILE = MicrostructureProfile(
@@ -69,7 +97,8 @@ BUILTIN_PROFILES: dict[str, MicrostructureProfile] = {
         name="pullback_no_chase",
         description=(
             "Pullback-preferred regime: downgrades single-bar parabolic spikes and climax-volume "
-            "chases away from 7d base to silent watch; keeps sharp exits without washout dampening."
+            "chases away from 7d base to silent watch with 24h anti-chase cooldown; keeps sharp "
+            "exits without washout dampening."
         ),
         enable_climax_drain_top=True,
         enable_guillotine_fast_track=True,
@@ -78,6 +107,7 @@ BUILTIN_PROFILES: dict[str, MicrostructureProfile] = {
         max_single_bar_chg_pct=16.5,
         climax_vol_chase_mult_7d=15.0,
         climax_vol_chase_min_low_7d_mult=1.12,
+        chase_suppression_cooldown_hours=24.0,
     ),
     "high_control_box": MicrostructureProfile(
         name="high_control_box",
@@ -97,7 +127,7 @@ BUILTIN_PROFILES: dict[str, MicrostructureProfile] = {
         name="wide_oi_washout",
         description=(
             "Wide-OI washout regime: preserves high-baseline retail-ratio breakouts without "
-            "crowding veto, adds 72h native OI unwind exit confirmation and strict washout shield."
+            "crowding veto, adds fail-closed 72h native OI unwind exit confirmation and strict shield."
         ),
         enable_washout_immunity_shield=True,
         enable_oi_72h_unwind=True,
@@ -113,24 +143,108 @@ def get_profile(name: str | None) -> MicrostructureProfile:
     return BUILTIN_PROFILES.get(str(name).strip().lower(), DEFAULT_PROFILE)
 
 
+def _parse_utc_iso(raw: Any) -> datetime:
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError("effective_from must be a non-empty ISO-8601 UTC string")
+    txt = raw.strip()
+    if txt.endswith("Z"):
+        txt = txt[:-1] + "+00:00"
+    dt = datetime.fromisoformat(txt)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    else:
+        dt = dt.astimezone(timezone.utc)
+    return dt
+
+
+def _validate_profile_name(raw: Any) -> str:
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError("profile name must be a non-empty string")
+    norm = raw.strip().lower()
+    if norm not in BUILTIN_PROFILES:
+        raise ValueError(f"unknown microstructure profile '{norm}'")
+    return norm
+
+
+def _parse_symbol_rule(raw: Any) -> ScheduledProfileRule:
+    """Validate and compile either a static string or a causal time-scheduled rule."""
+    if isinstance(raw, str):
+        return ScheduledProfileRule(default_profile=_validate_profile_name(raw))
+
+    if isinstance(raw, dict):
+        if "schedule" in raw:
+            sched = raw.get("schedule")
+            if not isinstance(sched, list) or not sched:
+                raise ValueError("schedule must be a non-empty list")
+            fb = _validate_profile_name(raw.get("fallback", "default"))
+            parsed: list[tuple[datetime, str]] = []
+            for item in sched:
+                if not isinstance(item, dict):
+                    raise ValueError("schedule items must be dicts")
+                eff_dt = _parse_utc_iso(item.get("effective_from"))
+                pname = _validate_profile_name(item.get("profile"))
+                parsed.append((eff_dt, pname))
+            parsed.sort(key=lambda x: x[0])
+            return ScheduledProfileRule(default_profile=fb, transitions=tuple(parsed))
+
+        pname = _validate_profile_name(raw.get("profile"))
+        if "effective_from" not in raw:
+            return ScheduledProfileRule(default_profile=pname)
+        eff_dt = _parse_utc_iso(raw.get("effective_from"))
+        fb = _validate_profile_name(raw.get("fallback", "default"))
+        return ScheduledProfileRule(default_profile=fb, transitions=((eff_dt, pname),))
+
+    if isinstance(raw, list) and raw:
+        parsed_list: list[tuple[datetime, str]] = []
+        for item in raw:
+            if not isinstance(item, dict):
+                raise ValueError("schedule list entries must be dicts")
+            eff_dt = _parse_utc_iso(item.get("effective_from"))
+            pname = _validate_profile_name(item.get("profile"))
+            parsed_list.append((eff_dt, pname))
+        parsed_list.sort(key=lambda x: x[0])
+        return ScheduledProfileRule(default_profile="default", transitions=tuple(parsed_list))
+
+    raise ValueError(f"unsupported symbol profile rule type: {type(raw).__name__}")
+
+
 class ProfileResolver:
-    """Resolves per-symbol microstructure profiles from an optional untracked local JSON file."""
+    """Resolves per-symbol microstructure profiles from an optional untracked local JSON file.
+
+    Security & safety invariants:
+    - Anchored to ``<repo_root>/config/profiles.local.json`` by default (CWD-independent).
+    - Atomic validation: any JSON parse error or schema error resets the ENTIRE resolver to
+      global ``default`` (a broken mapping file can never activate a non-default fallback).
+    - ``CoinConfig.custom_metadata`` can NEVER bypass or override the local profile configuration.
+    """
 
     def __init__(
         self,
         local_config_path: str | Path | None = DEFAULT_LOCAL_PROFILES_PATH,
         *,
-        symbol_profiles: dict[str, str] | None = None,
+        symbol_profiles: dict[str, Any] | None = None,
         default_profile: str = "default",
     ) -> None:
         self.local_config_path = Path(local_config_path) if local_config_path is not None else None
-        self._default_name = default_profile
-        self._symbol_map: dict[str, str] = {}
+        self._default_name: str = "default"
+        self._symbol_rules: dict[str, ScheduledProfileRule] = {}
+        self.config_valid: bool = True
+
         if symbol_profiles is not None:
-            for k, v in symbol_profiles.items():
-                key = str(k).strip().upper()
-                if key:
-                    self._symbol_map[key] = str(v).strip().lower()
+            try:
+                parsed_def = _validate_profile_name(default_profile)
+                parsed_rules: dict[str, ScheduledProfileRule] = {}
+                for k, v in symbol_profiles.items():
+                    if not isinstance(k, str) or not k.strip():
+                        raise ValueError("symbol key must be a non-empty string")
+                    parsed_rules[k.strip().upper()] = _parse_symbol_rule(v)
+                self._default_name = parsed_def
+                self._symbol_rules = parsed_rules
+            except Exception as exc:
+                logger.warning("Invalid programmatic profile config; resetting to global default: %s", exc)
+                self._default_name = "default"
+                self._symbol_rules = {}
+                self.config_valid = False
         else:
             self._load_local_file()
 
@@ -139,21 +253,45 @@ class ProfileResolver:
             return
         try:
             raw = json.loads(self.local_config_path.read_text(encoding="utf-8"))
-        except Exception as exc:
-            logger.warning("Failed to parse local profile config %s: %s", self.local_config_path, exc)
-            return
-        if not isinstance(raw, dict):
-            return
-        if isinstance(raw.get("default_profile"), str):
-            self._default_name = raw["default_profile"].strip().lower()
-        mapping = raw.get("symbol_profiles")
-        if isinstance(mapping, dict):
-            for k, v in mapping.items():
-                if isinstance(k, str) and isinstance(v, str) and k.strip():
-                    self._symbol_map[k.strip().upper()] = v.strip().lower()
+            if not isinstance(raw, dict):
+                raise ValueError("top-level local profile config must be a JSON object")
 
-    def resolve(self, coin: CoinConfig | None, *, symbol: str | None = None) -> MicrostructureProfile:
-        """Resolve the active profile for ``coin`` or ``symbol``, defaulting to ``default``."""
+            parsed_def = (
+                _validate_profile_name(raw["default_profile"])
+                if "default_profile" in raw
+                else "default"
+            )
+            mapping = raw.get("symbol_profiles", {})
+            if not isinstance(mapping, dict):
+                raise ValueError("'symbol_profiles' must be a JSON object")
+
+            parsed_rules: dict[str, ScheduledProfileRule] = {}
+            for k, v in mapping.items():
+                if not isinstance(k, str) or not k.strip():
+                    raise ValueError("symbol_profiles keys must be non-empty strings")
+                parsed_rules[k.strip().upper()] = _parse_symbol_rule(v)
+
+            self._default_name = parsed_def
+            self._symbol_rules = parsed_rules
+            self.config_valid = True
+        except Exception as exc:
+            logger.warning(
+                "Invalid local profile config %s (%s); atomically falling back to global default",
+                self.local_config_path,
+                exc,
+            )
+            self._default_name = "default"
+            self._symbol_rules = {}
+            self.config_valid = False
+
+    def resolve(
+        self,
+        coin: CoinConfig | None,
+        *,
+        symbol: str | None = None,
+        as_of: datetime | None = None,
+    ) -> MicrostructureProfile:
+        """Resolve the active profile for ``coin`` or ``symbol`` at UTC timestamp ``as_of``."""
         candidates: list[str] = []
         if coin is not None:
             if coin.symbol:
@@ -164,19 +302,15 @@ class ProfileResolver:
             candidates.append(symbol.strip().upper())
 
         for key in candidates:
-            mapped = self._symbol_map.get(key)
-            if mapped:
-                return get_profile(mapped)
-
-        if coin is not None and isinstance(coin.custom_metadata, dict):
-            meta_prof = coin.custom_metadata.get("microstructure_profile")
-            if isinstance(meta_prof, str) and meta_prof.strip():
-                return get_profile(meta_prof)
+            rule = self._symbol_rules.get(key)
+            if rule is not None:
+                return get_profile(rule.resolve_at(as_of))
 
         return get_profile(self._default_name)
 
     def snapshot_mapping(self) -> dict[str, Any]:
         return {
             "default_profile": get_profile(self._default_name).name,
-            "mapped_count": len(self._symbol_map),
+            "mapped_count": len(self._symbol_rules),
+            "config_valid": self.config_valid,
         }

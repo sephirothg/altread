@@ -3,7 +3,11 @@
   "symbol_profiles": {
     "EXAMPLE_A": "oi_expanding_breakout",
     "EXAMPLE_B": "pullback_no_chase",
-    "EXAMPLE_C": "high_control_box",
+    "EXAMPLE_C": {
+      "profile": "high_control_box",
+      "effective_from": "2026-12-01T00:00:00Z",
+      "fallback": "pullback_no_chase"
+    },
     "EXAMPLE_D": "wide_oi_washout"
   }
 }

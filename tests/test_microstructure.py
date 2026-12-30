@@ -346,12 +346,15 @@ class TestMicrostructureSignals(unittest.TestCase):
         self.assertAlmostEqual(ms["taker_sell_share_24h_pct"], 60.0)
         self.assertEqual(ms["oi_change_unit"], "native_coin")
         self.assertAlmostEqual(stealth.tls_now or 0.0, 1.50 - 49 * 0.002, places=3)
-        self.assertIsNotNone(stealth.tls_prev_24h)
-        self.assertIsNotNone(stealth.tls_change_12h_pct)
+        # No timestamps in this mock series -> aligned & native lookback fields fail closed to None,
+        # while legacy 984a6cd positional fields remain intact for default profile compatibility.
+        self.assertIsNone(stealth.tls_prev_24h_aligned)
+        self.assertIsNone(stealth.tls_change_12h_aligned_pct)
+        self.assertIsNone(stealth.oi_change_72h_native_pct)
         self.assertIsNotNone(stealth.px_change_24h_pct)
         self.assertAlmostEqual(ms["tls_now"], stealth.tls_now)
-        self.assertEqual(ms["tls_prev_24h"], stealth.tls_prev_24h)
-        self.assertEqual(ms["tls_change_12h_pct"], stealth.tls_change_12h_pct)
+        self.assertIsNone(ms["tls_prev_24h_aligned"])
+        self.assertIsNone(ms["tls_change_12h_aligned_pct"])
         self.assertEqual(ms["px_change_24h_pct"], stealth.px_change_24h_pct)
         self.assertEqual(len(seen_params), 4)
 
@@ -366,16 +369,17 @@ class TestMicrostructureSignals(unittest.TestCase):
              "1000", 0, "100000", 100, "500", "50000", "0"]
             for i in range(25)
         ]
-        # 75h OI series with real timestamps (native OI drops from 1000 at t-72h to 750 at t_now => -25%)
+        # 75h OI series with real timestamps (native OI drops from 1000 at t-72h to 750 at t_now => -25%,
+        # and from 850 at t-24h to 750 at t_now => -11.76%)
         oi_hist = [
             {
                 "timestamp": t0 + i * hr,
-                "sumOpenInterest": str(1000.0 if i <= 2 else 750.0),
-                "sumOpenInterestValue": str(100_000.0 if i <= 2 else 75_000.0),
+                "sumOpenInterest": str(1000.0 if i <= 2 else (850.0 if i <= 52 else 750.0)),
+                "sumOpenInterestValue": str(100_000.0 if i <= 2 else (85_000.0 if i <= 52 else 75_000.0)),
             }
             for i in range(75)
         ]
-        # TLS series with a large 10-hour GAP around t_now - 12h (missing bars i=32..42),
+        # TLS series with a large 11-hour GAP around t_now - 12h (missing bars i=32..42),
         # while t_now - 24h (i=25, val=1.20) and t_now - 48h (i=1, val=1.00) are intact and t_now (i=49, val=1.50)!
         tls_hist = []
         for i in range(50):
@@ -400,15 +404,49 @@ class TestMicrostructureSignals(unittest.TestCase):
         stealth = client.fetch_12h_stealth_metrics("DEMO_GAPUSDT")
         self.assertIsNotNone(stealth)
         assert stealth is not None
-        # 12h gap returns None cleanly WITHOUT aborting 24h or 48h!
+        # 12h gap returns None cleanly WITHOUT aborting aligned 24h or 48h!
         self.assertAlmostEqual(stealth.tls_now or 0.0, 1.50, places=3)
-        self.assertIsNone(stealth.tls_change_12h_pct)
-        self.assertAlmostEqual(stealth.tls_prev_24h or 0.0, 1.20, places=3)
-        self.assertAlmostEqual(stealth.tls_change_24h_pct or 0.0, 25.0, places=2)
-        self.assertAlmostEqual(stealth.tls_change_48h_pct or 0.0, 50.0, places=2)
-        # Timestamp-aligned 72h OI & 24h price change
-        self.assertAlmostEqual(stealth.oi_change_72h_pct or 0.0, -25.0, places=2)
+        self.assertIsNone(stealth.tls_change_12h_aligned_pct)
+        self.assertAlmostEqual(stealth.tls_prev_24h_aligned or 0.0, 1.20, places=3)
+        self.assertAlmostEqual(stealth.tls_change_24h_aligned_pct or 0.0, 25.0, places=2)
+        self.assertAlmostEqual(stealth.tls_change_48h_aligned_pct or 0.0, 50.0, places=2)
+        # Timestamp-aligned strictly native 24h/72h OI & 24h price change
+        self.assertAlmostEqual(stealth.oi_change_72h_native_pct or 0.0, -25.0, places=2)
+        self.assertAlmostEqual(stealth.oi_change_24h_native_pct or 0.0, -11.76, places=1)
         self.assertAlmostEqual(stealth.px_change_24h_pct or 0.0, 15.0, places=2)
+
+    def test_native_oi_lookbacks_fail_closed_when_only_usd_notional_present(self) -> None:
+        """Strictly native OI 24h/72h fields must stay None if sumOpenInterest is absent (never mix USD notional)."""
+        t0 = 1_767_225_600_000
+        hr = 3_600_000
+        klines_1h = [
+            [t0 + i * hr, "100", "105", "95", "100", "1000", 0, "100000", 100, "500", "50000", "0"]
+            for i in range(25)
+        ]
+        # Only USD notional present; sumOpenInterest missing!
+        oi_hist_usd_only = [
+            {"timestamp": t0 + i * hr, "sumOpenInterestValue": str(100_000.0 if i < 30 else 60_000.0)}
+            for i in range(75)
+        ]
+
+        class _UsdOnlyClient(LiveMicrostructureClient):
+            def _get_json(self, path, params):
+                if path == "/fapi/v1/klines":
+                    return klines_1h
+                if path == "/futures/data/openInterestHist":
+                    return oi_hist_usd_only
+                if path == "/futures/data/globalLongShortAccountRatio":
+                    return [{"timestamp": t0 + i * hr, "longShortRatio": "1.10"} for i in range(50)]
+                if path == "/futures/data/topLongShortPositionRatio":
+                    return [{"timestamp": t0 + i * hr, "longShortRatio": "1.20"} for i in range(50)]
+                return []
+
+        stealth = _UsdOnlyClient().fetch_12h_stealth_metrics("DEMO_USDUSDT")
+        self.assertIsNotNone(stealth)
+        assert stealth is not None
+        self.assertEqual(stealth.oi_change_unit, "usd_notional_fallback")
+        self.assertIsNone(stealth.oi_change_24h_native_pct)
+        self.assertIsNone(stealth.oi_change_72h_native_pct)
 
     def test_native_coin_oi_ignores_price_inflation_and_detects_2x4h_ema_break(self) -> None:
         """Native coin OI must NOT inflate with price; 2 consecutive closed 4H < EMA20/50 detected."""

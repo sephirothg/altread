@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import tempfile
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from config.settings import Layer1Config, Layer1Thresholds
@@ -14,6 +14,7 @@ from layer1.detector import AnomalyDetector
 from layer1.launch_scorer import LaunchScorer
 from layer1.profiles import (
     BUILTIN_PROFILES,
+    DEFAULT_LOCAL_PROFILES_PATH,
     DEFAULT_PROFILE,
     ProfileResolver,
     get_profile,
@@ -27,6 +28,7 @@ NOW = datetime(2026, 12, 30, 0, 0, tzinfo=timezone.utc)
 def _snap(
     symbol: str = "DEMO",
     *,
+    timestamp: datetime = NOW,
     price: float = 1.0,
     low_30d: float | None = 0.4,
     high_30d: float | None = 1.2,
@@ -44,7 +46,7 @@ def _snap(
     return MarketSnapshot(
         symbol=symbol,
         binance_symbol=f"{symbol}USDT",
-        timestamp=NOW,
+        timestamp=timestamp,
         price=price,
         volume_24h=10_000_000.0,
         quote_volume_24h=10_000_000.0,
@@ -60,23 +62,31 @@ def _snap(
 
 
 class TestNeutralProfileEngine(unittest.TestCase):
-    def test_missing_or_corrupt_local_config_falls_back_to_default(self) -> None:
+    def test_missing_or_corrupt_local_config_atomically_resets_to_global_default(self) -> None:
+        # Repo-root anchored path check (must be absolute, not CWD-relative)
+        self.assertTrue(DEFAULT_LOCAL_PROFILES_PATH.is_absolute())
+        self.assertEqual(DEFAULT_LOCAL_PROFILES_PATH.name, "profiles.local.json")
+        self.assertEqual(DEFAULT_LOCAL_PROFILES_PATH.parent.name, "config")
+
         with tempfile.TemporaryDirectory() as tmp:
             missing = Path(tmp) / "profiles.local.json"
             resolver_missing = ProfileResolver(local_config_path=missing)
             coin = CoinConfig(symbol="UNMAPPED", binance_symbol="UNMAPPEDUSDT")
             self.assertEqual(resolver_missing.resolve(coin), DEFAULT_PROFILE)
+            self.assertTrue(resolver_missing.config_valid)
 
             corrupt = Path(tmp) / "corrupt.json"
             corrupt.write_text("{not valid json", encoding="utf-8")
             resolver_corrupt = ProfileResolver(local_config_path=corrupt)
             self.assertEqual(resolver_corrupt.resolve(coin), DEFAULT_PROFILE)
+            self.assertFalse(resolver_corrupt.config_valid)
 
-            valid = Path(tmp) / "valid.json"
-            valid.write_text(
+            # Corrupt mapping with non-default default_profile -> ENTIRE config MUST reset to global default!
+            broken_schema = Path(tmp) / "broken_schema.json"
+            broken_schema.write_text(
                 json.dumps(
                     {
-                        "default_profile": "default",
+                        "default_profile": "high_control_box",
                         "symbol_profiles": {
                             "ALPHA": "high_control_box",
                             "BETA": "unknown_profile_name",
@@ -85,16 +95,147 @@ class TestNeutralProfileEngine(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
+            resolver_broken = ProfileResolver(local_config_path=broken_schema)
+            self.assertFalse(resolver_broken.config_valid)
+            self.assertEqual(resolver_broken.resolve(CoinConfig(symbol="ALPHA", binance_symbol="ALPHAUSDT")), DEFAULT_PROFILE)
+            self.assertEqual(resolver_broken.resolve(coin), DEFAULT_PROFILE)
+
+            # Valid config resolves mapped coins cleanly and ignores custom_metadata override attempts
+            valid = Path(tmp) / "valid.json"
+            valid.write_text(
+                json.dumps(
+                    {
+                        "default_profile": "default",
+                        "symbol_profiles": {
+                            "ALPHA": "high_control_box",
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
             resolver_valid = ProfileResolver(local_config_path=valid)
+            self.assertTrue(resolver_valid.config_valid)
             self.assertEqual(
                 resolver_valid.resolve(CoinConfig(symbol="ALPHA", binance_symbol="ALPHAUSDT")).name,
                 "high_control_box",
             )
-            self.assertEqual(
-                resolver_valid.resolve(CoinConfig(symbol="BETA", binance_symbol="BETAUSDT")),
-                DEFAULT_PROFILE,
+            coin_bypass = CoinConfig(
+                symbol="UNMAPPED",
+                binance_symbol="UNMAPPEDUSDT",
+                custom_metadata={"profile": "high_control_box"},
             )
-            self.assertEqual(resolver_valid.resolve(coin), DEFAULT_PROFILE)
+            self.assertEqual(resolver_valid.resolve(coin_bypass), DEFAULT_PROFILE)
+
+    def test_real_symbol_causal_effective_from_schedule(self) -> None:
+        """Real symbol key supports causal effective_from switching without fake aliases."""
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / "scheduled.json"
+            cfg.write_text(
+                json.dumps(
+                    {
+                        "default_profile": "default",
+                        "symbol_profiles": {
+                            "SYNTH_SCHED": {
+                                "profile": "high_control_box",
+                                "effective_from": "2026-12-01T00:00:00Z",
+                                "fallback": "pullback_no_chase",
+                            },
+                            "SYNTH_LIST": [
+                                {"effective_from": "2026-06-01T00:00:00Z", "profile": "oi_expanding_breakout"},
+                                {"effective_from": "2026-10-01T00:00:00Z", "profile": "wide_oi_washout"},
+                            ],
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            resolver = ProfileResolver(local_config_path=cfg)
+            self.assertTrue(resolver.config_valid)
+            c1 = CoinConfig(symbol="SYNTH_SCHED", binance_symbol="SYNTH_SCHEDUSDT")
+            c2 = CoinConfig(symbol="SYNTH_LIST", binance_symbol="SYNTH_LISTUSDT")
+
+            t_before = datetime(2026, 8, 21, 12, 0, tzinfo=timezone.utc)
+            t_exact = datetime(2026, 12, 1, 0, 0, tzinfo=timezone.utc)
+            t_after = datetime(2026, 12, 27, 4, 0, tzinfo=timezone.utc)
+
+            self.assertEqual(resolver.resolve(c1, as_of=t_before).name, "pullback_no_chase")
+            self.assertEqual(resolver.resolve(c1, as_of=t_exact).name, "high_control_box")
+            self.assertEqual(resolver.resolve(c1, as_of=t_after).name, "high_control_box")
+
+            self.assertEqual(resolver.resolve(c2, as_of=datetime(2026, 5, 1, tzinfo=timezone.utc)).name, "default")
+            self.assertEqual(resolver.resolve(c2, as_of=datetime(2026, 7, 1, tzinfo=timezone.utc)).name, "oi_expanding_breakout")
+            self.assertEqual(resolver.resolve(c2, as_of=datetime(2026, 11, 1, tzinfo=timezone.utc)).name, "wide_oi_washout")
+
+    def test_default_profile_strict_isolation_with_missing_top_ls_and_backfill_present(self) -> None:
+        """Default profile must NOT backfill top_ls from ms['tls_now'] or read new aligned/native fields."""
+        launch_scorer = LaunchScorer()
+        risk_scorer = RiskScorer()
+        thresholds = Layer1Thresholds()
+
+        # Adversarial case: top_trader_long_short_ratio=None, ms['tls_now']=0.65 (which would trigger
+        # whale-net-short veto under non-default backfill). Default must stay IGNITION!
+        snap_missing_tls = _snap(
+            symbol="SYNTH_DEF",
+            price=0.055,
+            low_30d=0.045,
+            high_30d=0.056,
+            global_ls=1.40,
+            top_ls=None,
+            funding_rate=-0.0005,
+            ms={
+                "oi_to_24h_vol_ratio": 1.60,
+                "peak_oi_to_24h_vol_ratio": 2.20,
+                "regime_4h": "bullish",
+                "ema20_4h": 0.049,
+                "ema50_4h": 0.047,
+                "ema_ribbon_gap_pct": 1.5,
+                "high_7d": 0.052,
+                "low_7d": 0.046,
+                "broke_7d_high": True,
+                "bar4h_open": 0.049,
+                "bar4h_close": 0.055,
+                "bar4h_change_pct": 12.2,
+                "bar4h_vol_mult_7d": 7.5,
+                "oi_change_4h_pct": 16.0,
+                "oi_change_12h_pct": 22.0,
+                "ls_change_4h_pct": -14.0,
+                "tls_now": 0.65,
+            },
+        )
+        res_def = launch_scorer.evaluate(snap_missing_tls, profile=DEFAULT_PROFILE)
+        self.assertEqual(res_def.stage, "IGNITION")
+        self.assertTrue(res_def.should_alert)
+        self.assertGreaterEqual(res_def.confidence_pct, 85)
+
+        # Under oi_expanding_breakout, tls_now backfill IS allowed and triggers whale-net-short veto
+        res_oie = launch_scorer.evaluate(snap_missing_tls, profile=get_profile("oi_expanding_breakout"))
+        self.assertFalse(res_oie.should_alert)
+
+        # Default RiskScorer must ignore new aligned/native fields
+        snap_risk = _snap(
+            price=0.18,
+            low_30d=0.08,
+            high_30d=0.25,
+            global_ls=1.80,
+            top_ls=None,
+            ms={
+                "regime_4h": "bearish",
+                "two_4h_below_ema20": True,
+                "two_4h_below_ema50": True,
+                "high_72h": 0.25,
+                "bar4h_change_pct": -4.0,
+                "oi_change_24h_pct": -4.0,
+                "oi_change_48h_pct": -4.0,
+                "oi_change_24h_native_pct": -10.0,
+                "oi_change_72h_native_pct": -30.0,
+                "tls_now": 0.70,
+                "tls_change_24h_aligned_pct": -30.0,
+            },
+        )
+        r_none = risk_scorer.evaluate(snap_risk, [], thresholds)
+        r_def = risk_scorer.evaluate(snap_risk, [], thresholds, profile=DEFAULT_PROFILE)
+        self.assertEqual(r_none.to_dict(), r_def.to_dict())
+        self.assertNotIn("oi_native_72h_unwind", {f.code for f in r_def.factors})
 
     def test_default_profile_matches_baseline_without_new_profile_side_effects(self) -> None:
         """Default profile must NOT activate profile-only climax/guillotine/shield/crowding rules."""
@@ -418,7 +559,8 @@ class TestNeutralProfileEngine(unittest.TestCase):
                 "bar4h_change_pct": -4.0,
                 "oi_change_24h_pct": -8.0,
                 "oi_change_48h_pct": -14.0,
-                "oi_change_72h_pct": -24.5,
+                "oi_change_24h_native_pct": -8.0,
+                "oi_change_72h_native_pct": -24.5,
                 "ls_change_24h_pct": 8.0,
                 "tls_change_24h_pct": -5.0,
             },
@@ -427,7 +569,66 @@ class TestNeutralProfileEngine(unittest.TestCase):
         self.assertEqual(r_72.tier, "P0")
         self.assertIn("oi_native_72h_unwind", {f.code for f in r_72.factors})
 
-    def test_detector_uses_isolated_temp_profile_config(self) -> None:
+    def test_fail_closed_missing_telemetry_guards_for_guillotine_and_72h_unwind(self) -> None:
+        """Missing TLS must never trigger guillotine; missing native 24h/72h OI must never trigger 72h unwind."""
+        risk_scorer = RiskScorer()
+        thresholds = Layer1Thresholds()
+
+        # 1) Guillotine fail-closed when TLS is None (never assume whales not defending)
+        guil_no_tls = _snap(
+            price=6.7,
+            low_30d=2.0,
+            high_30d=11.5,
+            global_ls=1.98,
+            top_ls=None,
+            ms={
+                "regime_4h": "neutral",
+                "ema20_4h": 9.5,
+                "high_72h": 11.5,
+                "bar4h_change_pct": -28.0,
+                "oi_change_24h_pct": 38.0,
+                "oi_change_48h_pct": 25.0,
+                "ls_change_24h_pct": 120.0,
+            },
+        )
+        r_guil = risk_scorer.evaluate(guil_no_tls, [], thresholds, profile=get_profile("high_control_box"))
+        self.assertNotIn("struct_guillotine_oi_surge", {f.code for f in r_guil.factors})
+
+        # 2) wide_oi_washout 72h unwind fail-closed: missing native 24h OI or non-native 72h OI must NOT fire
+        wow = get_profile("wide_oi_washout")
+        base_ms = {
+            "regime_4h": "bearish",
+            "two_4h_below_ema20": True,
+            "two_4h_below_ema50": True,
+            "high_72h": 0.25,
+            "bar4h_change_pct": -4.0,
+            "oi_change_24h_pct": -8.0,
+            "oi_change_48h_pct": -14.0,
+            "ls_change_24h_pct": 8.0,
+            "tls_change_24h_pct": -5.0,
+        }
+        # Missing oi_change_24h_native_pct -> blocked!
+        ms_no_24h = dict(base_ms, oi_change_72h_native_pct=-26.0)
+        r_no24 = risk_scorer.evaluate(
+            _snap(price=0.18, low_30d=0.08, high_30d=0.25, global_ls=1.80, top_ls=1.20, ms=ms_no_24h),
+            [],
+            thresholds,
+            profile=wow,
+        )
+        self.assertNotIn("oi_native_72h_unwind", {f.code for f in r_no24.factors})
+
+        # Only legacy/USD oi_change_72h_pct set without oi_change_72h_native_pct -> blocked!
+        ms_usd_only = dict(base_ms, oi_change_72h_pct=-30.0, oi_change_24h_native_pct=-8.0)
+        r_usd = risk_scorer.evaluate(
+            _snap(price=0.18, low_30d=0.08, high_30d=0.25, global_ls=1.80, top_ls=1.20, ms=ms_usd_only),
+            [],
+            thresholds,
+            profile=wow,
+        )
+        self.assertNotIn("oi_native_72h_unwind", {f.code for f in r_usd.factors})
+
+    def test_detector_pullback_no_chase_anti_chase_cooldown_and_ema20_reset(self) -> None:
+        """Overextended chase suppression activates 24h anti-chase cooldown until EMA20 pullback or expiry."""
         with tempfile.TemporaryDirectory() as tmp:
             cfg_path = Path(tmp) / "profiles.local.json"
             cfg_path.write_text(
@@ -440,8 +641,12 @@ class TestNeutralProfileEngine(unittest.TestCase):
                 profile_resolver=ProfileResolver(local_config_path=cfg_path),
             )
             coin = CoinConfig(symbol="SYNTH", binance_symbol="SYNTHUSDT")
+            t0 = datetime(2026, 6, 22, 4, 0, tzinfo=timezone.utc)
+
+            # Bar 1 (t0): +18% overextended spike -> suppressed & arms 24h anti-chase cooldown
             spike = _snap(
                 "SYNTH",
+                timestamp=t0,
                 price=1.18,
                 low_30d=0.90,
                 high_30d=1.20,
@@ -449,6 +654,7 @@ class TestNeutralProfileEngine(unittest.TestCase):
                 top_ls=1.50,
                 ms={
                     "regime_4h": "bullish",
+                    "ema20_4h": 1.00,
                     "broke_7d_high": True,
                     "low_7d": 0.95,
                     "bar4h_open": 1.00,
@@ -460,9 +666,75 @@ class TestNeutralProfileEngine(unittest.TestCase):
                     "ls_change_4h_pct": -10.0,
                 },
             )
-            # Blocked as overextended_watch under pullback_no_chase -> no TriggerEvent
             self.assertIsNone(det.evaluate(coin, spike))
             self.assertTrue(spike.extra_signals["launch_assessment"]["overextended_watch"])
+
+            # Bar 2 (t0 + 4h): follow-up chase bar (+8% far above EMA20=1.02) -> STILL suppressed by anti-chase cooldown!
+            followup = _snap(
+                "SYNTH",
+                timestamp=t0 + timedelta(hours=4),
+                price=1.27,
+                low_30d=0.90,
+                high_30d=1.28,
+                global_ls=1.10,
+                top_ls=1.55,
+                ms={
+                    "regime_4h": "bullish",
+                    "ema20_4h": 1.02,
+                    "broke_7d_high": True,
+                    "low_7d": 0.95,
+                    "bar4h_open": 1.175,
+                    "bar4h_close": 1.27,
+                    "bar4h_change_pct": 8.1,
+                    "bar4h_vol_mult_7d": 6.0,
+                    "oi_change_4h_pct": 12.0,
+                    "oi_change_12h_pct": 16.0,
+                    "ls_change_4h_pct": -8.0,
+                },
+            )
+            self.assertIsNone(det.evaluate(coin, followup))
+            self.assertFalse(followup.extra_signals["launch_assessment"]["should_alert"])
+            self.assertTrue(followup.extra_signals["launch_assessment"]["overextended_watch"])
+
+            # Bar 3 (t0 + 8h): genuine pullback to EMA20 (1.03 <= 1.03 * 1.01) clears cooldown
+            pullback = _snap(
+                "SYNTH",
+                timestamp=t0 + timedelta(hours=8),
+                price=1.03,
+                low_30d=0.90,
+                high_30d=1.28,
+                global_ls=1.10,
+                top_ls=1.55,
+                ms={"regime_4h": "bullish", "ema20_4h": 1.03, "bar4h_change_pct": -4.0},
+            )
+            self.assertIsNone(det.evaluate(coin, pullback))
+
+            # Bar 4 (t0 + 12h): clean breakout after pullback -> allowed to fire!
+            rebreak = _snap(
+                "SYNTH",
+                timestamp=t0 + timedelta(hours=12),
+                price=1.15,
+                low_30d=0.90,
+                high_30d=1.28,
+                global_ls=1.05,
+                top_ls=1.60,
+                ms={
+                    "regime_4h": "bullish",
+                    "ema20_4h": 1.04,
+                    "broke_7d_high": True,
+                    "low_7d": 0.95,
+                    "bar4h_open": 1.05,
+                    "bar4h_close": 1.15,
+                    "bar4h_change_pct": 9.5,
+                    "bar4h_vol_mult_7d": 6.0,
+                    "oi_change_4h_pct": 13.0,
+                    "oi_change_12h_pct": 16.0,
+                    "ls_change_4h_pct": -9.0,
+                },
+            )
+            ev = det.evaluate(coin, rebreak)
+            self.assertIsNotNone(ev)
+            self.assertTrue(rebreak.extra_signals["launch_assessment"]["should_alert"])
             self.assertEqual(len(BUILTIN_PROFILES), 5)
 
 

@@ -47,6 +47,10 @@ class AnomalyDetector:
         # Tracks last emitted launch wave per symbol:
         # symbol -> (stage, score, timestamp_sec, ref_price, retested_ema20)
         self._last_launch_state: dict[str, tuple[str, int, float, float, bool]] = {}
+        # Tracks anti-chase suppression window per symbol (populated only when active profile
+        # sets chase_suppression_cooldown_hours > 0 and LaunchScorer flags overextended_watch):
+        # symbol -> suppress_until_timestamp_sec
+        self._chase_suppressed_until: dict[str, float] = {}
 
     @property
     def rules(self) -> tuple[AnomalyRule, ...]:
@@ -82,7 +86,7 @@ class AnomalyDetector:
                 anomalies.append(hit)
 
         adaptive = compute_adaptive_thresholds(snapshot, coin)
-        profile = self.profile_resolver.resolve(coin)
+        profile = self.profile_resolver.resolve(coin, as_of=snapshot.timestamp)
         risk = self.risk_scorer.evaluate(
             snapshot,
             prior_snapshots,
@@ -238,9 +242,39 @@ class AnomalyDetector:
                     )
                     prev_l = self._last_launch_state[coin.symbol]
 
+        # Profile-gated anti-chase cooldown: when a chase spike is downgraded to overextended_watch
+        # under a pullback-preferred profile, suppress immediate next-bar follow-on chase alerts
+        # until either the cooldown expires OR price genuinely pulls back to 4H EMA20.
+        if profile.chase_suppression_cooldown_hours > 0.0:
+            ema20_retested_now = bool(
+                ema20_4h is not None
+                and ema20_4h > 0
+                and (
+                    (snapshot.price > 0 and snapshot.price <= ema20_4h * 1.01)
+                    or (bar4h_low is not None and bar4h_low > 0 and bar4h_low <= ema20_4h * 1.01)
+                )
+            )
+            if launch.overextended_watch:
+                until_ts = now_s + profile.chase_suppression_cooldown_hours * 3600.0
+                prev_until = self._chase_suppressed_until.get(coin.symbol, 0.0)
+                self._chase_suppressed_until[coin.symbol] = max(prev_until, until_ts)
+            elif ema20_retested_now and coin.symbol in self._chase_suppressed_until:
+                self._chase_suppressed_until.pop(coin.symbol, None)
+            elif now_s >= self._chase_suppressed_until.get(coin.symbol, 0.0):
+                self._chase_suppressed_until.pop(coin.symbol, None)
+
+        chase_suppressed_now = bool(
+            profile.chase_suppression_cooldown_hours > 0.0
+            and now_s < self._chase_suppressed_until.get(coin.symbol, 0.0)
+        )
+        if chase_suppressed_now and launch.should_alert:
+            launch_dict["should_alert"] = False
+            launch_dict["overextended_watch"] = True
+            launch_dict["chase_cooldown_suppressed"] = True
+
         # Same-wave 24h Launch cooldown: do NOT re-emit a chasing Launch alert inside 24h,
         # and after 24h require either a pullback to EMA20 (retested=True) or >= 72h elapsed.
-        if launch.should_alert and launch.stage in {"PRE_LIFTOFF", "IGNITION"}:
+        if launch.should_alert and launch.stage in {"PRE_LIFTOFF", "IGNITION"} and not chase_suppressed_now:
             elapsed_l = (now_s - prev_l[2]) if prev_l is not None else 1e9
             is_fresh_launch = (
                 prev_l is None

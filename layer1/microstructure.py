@@ -122,7 +122,8 @@ class Stealth12hMetrics:
     oi_change_4h_pct: float | None = None
     oi_change_24h_pct: float | None = None
     oi_change_48h_pct: float | None = None
-    oi_change_72h_pct: float | None = None
+    oi_change_24h_native_pct: float | None = None
+    oi_change_72h_native_pct: float | None = None
     oi_native_now: float | None = None
     oi_change_unit: str = "native_coin"
     ls_change_4h_pct: float | None = None
@@ -134,8 +135,10 @@ class Stealth12hMetrics:
     gls_now: float | None = None
     gls_prev_24h: float | None = None
     tls_now: float | None = None
-    tls_prev_24h: float | None = None
-    tls_change_12h_pct: float | None = None
+    tls_prev_24h_aligned: float | None = None
+    tls_change_12h_aligned_pct: float | None = None
+    tls_change_24h_aligned_pct: float | None = None
+    tls_change_48h_aligned_pct: float | None = None
     tls_change_24h_pct: float | None = None
     tls_change_48h_pct: float | None = None
     px_change_24h_pct: float | None = None
@@ -150,15 +153,17 @@ def lookup_series_value_at_hours_ago(
     value_key: str,
     hours_back: float,
     *,
-    fallback_idx_offset: int,
+    fallback_idx_offset: int | None = None,
     max_staleness_hours: float = 6.0,
+    require_timestamp: bool = True,
 ) -> float | None:
     """Lookup a historical metric value at least ``hours_back`` prior to the latest row.
 
-    When rows include positive epoch-ms ``timestamp`` fields (real Binance payloads),
-    aligns strictly by timestamp and rejects stale matches older than
+    Aligns strictly by epoch-ms ``timestamp`` and rejects stale matches older than
     ``hours_back + max_staleness_hours`` (returning ``None`` across data gaps).
-    Falls back to positional index offset only for legacy payloads lacking timestamps.
+    When ``require_timestamp`` is True (default for all v3.1.1 aligned fields), rows
+    lacking valid timestamps fail closed and return ``None`` instead of using positional
+    index guesses.
     """
     if not rows:
         return None
@@ -198,7 +203,8 @@ def lookup_series_value_at_hours_ago(
                 best_val = val
         return best_val
 
-    # Legacy test-payload fallback (no timestamps provided)
+    if require_timestamp or fallback_idx_offset is None:
+        return None
     if len(rows) >= fallback_idx_offset:
         ref = rows[-fallback_idx_offset]
         if isinstance(ref, dict):
@@ -583,16 +589,16 @@ class LiveMicrostructureClient(MicrostructureDataClient):
                 return None
             px_chg = (c_end / c_start - 1.0) * 100.0
             range_pct = (hi - lo) / lo * 100.0
-            # Timestamp-aligned 24h price change from closed 1h klines (isolated from 12h calculation)
+            # Strictly timestamp-aligned 24h price change from closed 1h klines (fail-closed if missing timestamps)
             px_chg_24h: float | None = None
             try:
                 closed_klines = klines[:-1]
                 if len(closed_klines) >= 24:
                     last_closed_ts = int(closed_klines[-1][0])
-                    target_24h_open_ts = last_closed_ts - 23 * 3_600_000
-                    min_valid_open_ts = target_24h_open_ts - 3 * 3_600_000
-                    ref_open: float | None = None
                     if last_closed_ts > 0:
+                        target_24h_open_ts = last_closed_ts - 23 * 3_600_000
+                        min_valid_open_ts = target_24h_open_ts - 3 * 3_600_000
+                        ref_open: float | None = None
                         best_k_ts = -1
                         for bar in closed_klines:
                             if not isinstance(bar, Sequence) or len(bar) < 5:
@@ -603,12 +609,8 @@ class LiveMicrostructureClient(MicrostructureDataClient):
                                 if o_val > 0:
                                     best_k_ts = b_ts
                                     ref_open = o_val
-                    else:
-                        o_val = float(closed_klines[-24][1])
-                        if o_val > 0:
-                            ref_open = o_val
-                    if ref_open is not None and ref_open > 0:
-                        px_chg_24h = round((c_end / ref_open - 1.0) * 100.0, 2)
+                        if ref_open is not None and ref_open > 0:
+                            px_chg_24h = round((c_end / ref_open - 1.0) * 100.0, 2)
             except Exception:
                 px_chg_24h = None
 
@@ -653,15 +655,34 @@ class LiveMicrostructureClient(MicrostructureDataClient):
                 oi_48h_start = _extract_oi(oi_hist[-48], oi_key)
                 if oi_48h_start > 0:
                     oi_chg_48h = round((oi_end / oi_48h_start - 1.0) * 100.0, 2)
-            oi_chg_72h: float | None = None
-            try:
-                oi_72h_start = lookup_series_value_at_hours_ago(
-                    oi_hist, oi_key, 72.0, fallback_idx_offset=72
-                )
-                if oi_72h_start is not None and oi_72h_start > 0:
-                    oi_chg_72h = round((oi_end / oi_72h_start - 1.0) * 100.0, 2)
-            except Exception:
-                oi_chg_72h = None
+            # Strictly native-coin & timestamp-aligned 24h / 72h OI changes (never mixes USD notional!)
+            oi_chg_24h_native: float | None = None
+            oi_chg_72h_native: float | None = None
+            if oi_native_end is not None and oi_native_end > 0:
+                try:
+                    oi_24h_nat_start = lookup_series_value_at_hours_ago(
+                        oi_hist,
+                        "sumOpenInterest",
+                        24.0,
+                        max_staleness_hours=6.0,
+                        require_timestamp=True,
+                    )
+                    if oi_24h_nat_start is not None and oi_24h_nat_start > 0:
+                        oi_chg_24h_native = round((oi_native_end / oi_24h_nat_start - 1.0) * 100.0, 2)
+                except Exception:
+                    oi_chg_24h_native = None
+                try:
+                    oi_72h_nat_start = lookup_series_value_at_hours_ago(
+                        oi_hist,
+                        "sumOpenInterest",
+                        72.0,
+                        max_staleness_hours=6.0,
+                        require_timestamp=True,
+                    )
+                    if oi_72h_nat_start is not None and oi_72h_nat_start > 0:
+                        oi_chg_72h_native = round((oi_native_end / oi_72h_nat_start - 1.0) * 100.0, 2)
+                except Exception:
+                    oi_chg_72h_native = None
 
             # 1h Global L/S shift (4h / 12h / 24h / 48h + trailing 12h stagger peak)
             ls_chg_4h: float | None = None
@@ -707,19 +728,39 @@ class LiveMicrostructureClient(MicrostructureDataClient):
             except Exception:
                 pass
 
-            # 1h Top-trader Position L/S shift (timestamp-aligned 12h / 24h / 48h + current level)
-            # Each horizon is parsed in an isolated try/except so a 12h gap never aborts 24h/48h.
-            tls_now: float | None = None
-            tls_prev_24h: float | None = None
-            tls_chg_12h: float | None = None
+            # 1h Top-trader Position L/S shift:
+            # 1) Legacy 24h/48h fields preserve exact 984a6cd baseline semantics for default profile.
+            # 2) New aligned fields (tls_now / *_aligned) use strict timestamp alignment in isolated
+            #    try/except blocks and fail closed to None if timestamps are absent or gapped.
             tls_chg_24h: float | None = None
             tls_chg_48h: float | None = None
+            tls_now: float | None = None
+            tls_prev_24h_aligned: float | None = None
+            tls_chg_12h_aligned: float | None = None
+            tls_chg_24h_aligned: float | None = None
+            tls_chg_48h_aligned: float | None = None
             tls_hist: Any = None
             try:
                 tls_hist = f_tls.result()
             except Exception:
                 tls_hist = None
             if isinstance(tls_hist, list) and len(tls_hist) >= 1:
+                # Preserve exact 984a6cd tls_change_24h_pct / tls_change_48h_pct
+                try:
+                    if len(tls_hist) >= 24:
+                        tls_now_legacy = float(tls_hist[-1].get("longShortRatio") or 0.0)
+                        if tls_now_legacy > 0:
+                            tls_24h = float(tls_hist[-24].get("longShortRatio") or 0.0)
+                            if tls_24h > 0:
+                                tls_chg_24h = round((tls_now_legacy / tls_24h - 1.0) * 100.0, 2)
+                            if len(tls_hist) >= 48:
+                                tls_48h = float(tls_hist[-48].get("longShortRatio") or 0.0)
+                                if tls_48h > 0:
+                                    tls_chg_48h = round((tls_now_legacy / tls_48h - 1.0) * 100.0, 2)
+                except Exception:
+                    pass
+
+                # Strictly timestamp-aligned TLS fields (isolated try/except per horizon)
                 tls_now_v = 0.0
                 try:
                     tls_now_v = float(tls_hist[-1].get("longShortRatio") or 0.0)
@@ -729,35 +770,43 @@ class LiveMicrostructureClient(MicrostructureDataClient):
                     tls_now_v = 0.0
                 if tls_now_v > 0:
                     try:
-                        tls_12h = lookup_series_value_at_hours_ago(
+                        tls_12h_al = lookup_series_value_at_hours_ago(
                             tls_hist,
                             "longShortRatio",
                             12.0,
-                            fallback_idx_offset=12,
                             max_staleness_hours=3.0,
+                            require_timestamp=True,
                         )
-                        if tls_12h is not None and tls_12h > 0:
-                            tls_chg_12h = round((tls_now_v / tls_12h - 1.0) * 100.0, 2)
+                        if tls_12h_al is not None and tls_12h_al > 0:
+                            tls_chg_12h_aligned = round((tls_now_v / tls_12h_al - 1.0) * 100.0, 2)
                     except Exception:
-                        tls_chg_12h = None
+                        tls_chg_12h_aligned = None
                     try:
-                        tls_24h = lookup_series_value_at_hours_ago(
-                            tls_hist, "longShortRatio", 24.0, fallback_idx_offset=24
+                        tls_24h_al = lookup_series_value_at_hours_ago(
+                            tls_hist,
+                            "longShortRatio",
+                            24.0,
+                            max_staleness_hours=6.0,
+                            require_timestamp=True,
                         )
-                        if tls_24h is not None and tls_24h > 0:
-                            tls_prev_24h = round(tls_24h, 4)
-                            tls_chg_24h = round((tls_now_v / tls_24h - 1.0) * 100.0, 2)
+                        if tls_24h_al is not None and tls_24h_al > 0:
+                            tls_prev_24h_aligned = round(tls_24h_al, 4)
+                            tls_chg_24h_aligned = round((tls_now_v / tls_24h_al - 1.0) * 100.0, 2)
                     except Exception:
-                        tls_prev_24h = None
-                        tls_chg_24h = None
+                        tls_prev_24h_aligned = None
+                        tls_chg_24h_aligned = None
                     try:
-                        tls_48h = lookup_series_value_at_hours_ago(
-                            tls_hist, "longShortRatio", 48.0, fallback_idx_offset=48
+                        tls_48h_al = lookup_series_value_at_hours_ago(
+                            tls_hist,
+                            "longShortRatio",
+                            48.0,
+                            max_staleness_hours=6.0,
+                            require_timestamp=True,
                         )
-                        if tls_48h is not None and tls_48h > 0:
-                            tls_chg_48h = round((tls_now_v / tls_48h - 1.0) * 100.0, 2)
+                        if tls_48h_al is not None and tls_48h_al > 0:
+                            tls_chg_48h_aligned = round((tls_now_v / tls_48h_al - 1.0) * 100.0, 2)
                     except Exception:
-                        tls_chg_48h = None
+                        tls_chg_48h_aligned = None
 
             result = Stealth12hMetrics(
                 px_change_12h_pct=round(px_chg, 2),
@@ -767,7 +816,8 @@ class LiveMicrostructureClient(MicrostructureDataClient):
                 oi_change_4h_pct=oi_chg_4h,
                 oi_change_24h_pct=oi_chg_24h,
                 oi_change_48h_pct=oi_chg_48h,
-                oi_change_72h_pct=oi_chg_72h,
+                oi_change_24h_native_pct=oi_chg_24h_native,
+                oi_change_72h_native_pct=oi_chg_72h_native,
                 oi_native_now=round(oi_native_end, 2) if oi_native_end is not None else None,
                 oi_change_unit=oi_unit,
                 ls_change_4h_pct=ls_chg_4h,
@@ -779,8 +829,10 @@ class LiveMicrostructureClient(MicrostructureDataClient):
                 gls_now=gls_now,
                 gls_prev_24h=gls_prev_24h,
                 tls_now=tls_now,
-                tls_prev_24h=tls_prev_24h,
-                tls_change_12h_pct=tls_chg_12h,
+                tls_prev_24h_aligned=tls_prev_24h_aligned,
+                tls_change_12h_aligned_pct=tls_chg_12h_aligned,
+                tls_change_24h_aligned_pct=tls_chg_24h_aligned,
+                tls_change_48h_aligned_pct=tls_chg_48h_aligned,
                 tls_change_24h_pct=tls_chg_24h,
                 tls_change_48h_pct=tls_chg_48h,
                 px_change_24h_pct=px_chg_24h,
@@ -923,7 +975,8 @@ class MicrostructureSignalProvider(SignalProvider):
                     "oi_change_4h_pct": stealth.oi_change_4h_pct,
                     "oi_change_24h_pct": stealth.oi_change_24h_pct,
                     "oi_change_48h_pct": stealth.oi_change_48h_pct,
-                    "oi_change_72h_pct": stealth.oi_change_72h_pct,
+                    "oi_change_24h_native_pct": stealth.oi_change_24h_native_pct,
+                    "oi_change_72h_native_pct": stealth.oi_change_72h_native_pct,
                     "oi_native_now": stealth.oi_native_now,
                     "oi_change_unit": stealth.oi_change_unit,
                     "ls_change_4h_pct": stealth.ls_change_4h_pct,
@@ -935,8 +988,10 @@ class MicrostructureSignalProvider(SignalProvider):
                     "gls_now": stealth.gls_now,
                     "gls_prev_24h": stealth.gls_prev_24h,
                     "tls_now": stealth.tls_now,
-                    "tls_prev_24h": stealth.tls_prev_24h,
-                    "tls_change_12h_pct": stealth.tls_change_12h_pct,
+                    "tls_prev_24h_aligned": stealth.tls_prev_24h_aligned,
+                    "tls_change_12h_aligned_pct": stealth.tls_change_12h_aligned_pct,
+                    "tls_change_24h_aligned_pct": stealth.tls_change_24h_aligned_pct,
+                    "tls_change_48h_aligned_pct": stealth.tls_change_48h_aligned_pct,
                     "tls_change_24h_pct": stealth.tls_change_24h_pct,
                     "tls_change_48h_pct": stealth.tls_change_48h_pct,
                     "px_change_24h_pct": stealth.px_change_24h_pct,
