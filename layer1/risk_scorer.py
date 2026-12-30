@@ -200,6 +200,7 @@ class RiskScorer:
         oi_24h = _sf(ms.get("oi_change_24h_pct"))
         oi_48h = _sf(ms.get("oi_change_48h_pct"))
         oi_24h_native = None if is_default_prof else _sf(ms.get("oi_change_24h_native_pct"))
+        oi_48h_native = None if is_default_prof else _sf(ms.get("oi_change_48h_native_pct"))
         oi_72h_native = None if is_default_prof else _sf(ms.get("oi_change_72h_native_pct"))
         ls_24h = _sf(ms.get("ls_change_24h_pct"))
         ls_48h = _sf(ms.get("ls_change_48h_pct"))
@@ -218,24 +219,10 @@ class RiskScorer:
         )
         tls_24h = _sf(ms.get("tls_change_24h_pct"))
         tls_48h = _sf(ms.get("tls_change_48h_pct"))
-        tls_24h_shield = (
-            None
-            if is_default_prof
-            else (
-                _sf(ms.get("tls_change_24h_aligned_pct"))
-                if ms.get("tls_change_24h_aligned_pct") is not None
-                else tls_24h
-            )
-        )
-        tls_48h_shield = (
-            None
-            if is_default_prof
-            else (
-                _sf(ms.get("tls_change_48h_aligned_pct"))
-                if ms.get("tls_change_48h_aligned_pct") is not None
-                else tls_48h
-            )
-        )
+        # Strictly timestamp-aligned TLS for all v3.1.x profile-gated branches (fail-closed:
+        # NEVER falls back to legacy positional tls_change_24h_pct / tls_change_48h_pct).
+        tls_24h_aligned = None if is_default_prof else _sf(ms.get("tls_change_24h_aligned_pct"))
+        tls_48h_aligned = None if is_default_prof else _sf(ms.get("tls_change_48h_aligned_pct"))
         fr_now = snapshot.funding_rate
 
         gls_surge_candidates = [v for v in (ls_24h, ls_48h, max_ls_12h) if v is not None]
@@ -272,7 +259,8 @@ class RiskScorer:
         )
 
         # Profile-gated Channel A fast-track (Climax Drain Top): parabolic vertical blowoff
-        # collapsing >= -20% in one 4H bar while native OI drains violently (48h <= -35%, 24h <= -18%).
+        # collapsing >= -20% in one 4H bar while strictly native timestamp-aligned OI drains
+        # violently (48h_native <= -35%, 24h_native <= -18%); fail-closed on missing native/aligned fields.
         climax_drain_top = bool(
             prof.enable_climax_drain_top
             and max_72h_mult_30d is not None
@@ -281,10 +269,10 @@ class RiskScorer:
             and bar4h_chg <= -20.0
             and drawdown_72h_pct is not None
             and drawdown_72h_pct <= -20.0
-            and oi_48h is not None
-            and oi_48h <= -35.0
-            and oi_24h is not None
-            and oi_24h <= -18.0
+            and oi_48h_native is not None
+            and oi_48h_native <= -35.0
+            and oi_24h_native is not None
+            and oi_24h_native <= -18.0
             and (
                 (
                     below_ema20
@@ -293,14 +281,14 @@ class RiskScorer:
                         or (
                             tls_now is not None
                             and tls_now < 1.05
-                            and tls_48h is not None
-                            and tls_48h <= -10.0
+                            and tls_48h_aligned is not None
+                            and tls_48h_aligned <= -10.0
                         )
                     )
                 )
                 or (
                     bar4h_chg <= -25.0
-                    and oi_48h <= -45.0
+                    and oi_48h_native <= -45.0
                     and fr_now is not None
                     and fr_now <= -0.0050
                 )
@@ -309,7 +297,7 @@ class RiskScorer:
 
         # Profile-gated Channel B fast-track (Depth-Guarded Guillotine OI-Surge):
         # requires drawdown not already exhausted (> guillotine_max_drawdown_72h_pct, e.g. > -65%)
-        # and optionally live high zone (mult_30d >= 1.8) to prevent bottom-of-crash P0 spam.
+        # and strictly native timestamp-aligned 24h OI >= +25% + non-null TLS (fail-closed).
         guillotine_depth_ok = bool(
             drawdown_72h_pct is not None
             and drawdown_72h_pct > prof.guillotine_max_drawdown_72h_pct
@@ -335,8 +323,8 @@ class RiskScorer:
         guillotine_oi_surge = bool(
             prof.enable_guillotine_fast_track
             and guillotine_depth_ok
-            and oi_24h is not None
-            and oi_24h >= 25.0
+            and oi_24h_native is not None
+            and oi_24h_native >= 25.0
             and retail_crowded_knife_catch
             and whales_not_defending_guillotine
         )
@@ -371,10 +359,10 @@ class RiskScorer:
                 RiskFactorHit(
                     code="struct_climax_drain_top",
                     points=3,
-                    label_zh=f"高位高潮抽血急崩({bar4h_chg:+.1f}%·48h OI {oi_48h:+.0f}%)",
+                    label_zh=f"高位高潮抽血急崩({bar4h_chg:+.1f}%·48h OI {oi_48h_native:+.0f}%)",
                     detail=(
-                        f"Climax drain top 4H {bar4h_chg:+.2f}%, 48h OI {oi_48h:+.1f}%, "
-                        f"24h OI {oi_24h:+.1f}%, funding={fr_now}"
+                        f"Climax drain top 4H {bar4h_chg:+.2f}%, 48h native OI {oi_48h_native:+.1f}%, "
+                        f"24h native OI {oi_24h_native:+.1f}%, funding={fr_now}"
                     ),
                     dimension="structure",
                 )
@@ -385,10 +373,10 @@ class RiskScorer:
                 RiskFactorHit(
                     code="struct_guillotine_oi_surge",
                     points=3,
-                    label_zh=f"高位急跌增仓核砸({bar4h_chg:+.1f}%·24h OI {oi_24h:+.0f}%)",
+                    label_zh=f"高位急跌增仓核砸({bar4h_chg:+.1f}%·24h OI {oi_24h_native:+.0f}%)",
                     detail=(
                         f"Guillotine breakdown 4H {bar4h_chg:+.2f}% with 24h native OI "
-                        f"{oi_24h:+.1f}% and crowded retail GLS={gls_now}"
+                        f"{oi_24h_native:+.1f}% and crowded retail GLS={gls_now}"
                     ),
                     dimension="structure",
                 )
@@ -619,7 +607,15 @@ class RiskScorer:
         # 3C) Post-EMA50 breakdown native-coin OI reverse surge (>= +15% short waterfall)
         if has_short_waterfall:
             dim_capital = True
-            ref_oi = oi_48h if (oi_48h is not None and oi_48h >= 15.0) else (oi_24h or 0.0)
+            ref_oi = (
+                oi_48h
+                if (post_ema50_waterfall and oi_48h is not None and oi_48h >= 15.0)
+                else (
+                    oi_24h
+                    if (post_ema50_waterfall and oi_24h is not None)
+                    else (oi_24h_native if oi_24h_native is not None else (oi_24h or 0.0))
+                )
+            )
             factors.append(
                 RiskFactorHit(
                     code="oi_native_short_waterfall",
@@ -855,15 +851,16 @@ class RiskScorer:
             and in_usd < adaptive.onchain_1h_early_usd
         )
 
-        # Profile-gated Washout Immunity Shield: strictly requires ALL OI/GLS/TLS fields to be
-        # non-null so missing telemetry can never accidentally suppress a real P0 alert.
+        # Profile-gated Washout Immunity Shield: strictly requires ALL native timestamp-aligned OI
+        # and timestamp-aligned TLS fields to be non-null (NEVER falls back to legacy positional
+        # TLS or USD notional OI so missing/unaligned telemetry can never downgrade a real P0).
         strict_telemetry_present = (
-            oi_48h is not None
-            and oi_24h is not None
+            oi_48h_native is not None
+            and oi_24h_native is not None
             and gls_now is not None
             and tls_now is not None
-            and tls_24h_shield is not None
-            and tls_48h_shield is not None
+            and tls_24h_aligned is not None
+            and tls_48h_aligned is not None
         )
         if (
             prof.enable_washout_immunity_shield
@@ -877,12 +874,12 @@ class RiskScorer:
             and not guillotine_oi_surge
             and not has_short_waterfall
             and not has_oi_72h_unwind
-            and oi_48h > prof.washout_max_oi_48h_drop_pct
-            and oi_24h > -20.0
+            and oi_48h_native > prof.washout_max_oi_48h_drop_pct
+            and oi_24h_native > -20.0
             and tls_now >= 1.45
             and (tls_now - gls_now) >= 0.40
-            and tls_24h_shield > -10.0
-            and tls_48h_shield > -12.0
+            and tls_24h_aligned > -10.0
+            and tls_48h_aligned > -12.0
         ):
             tier = "P1"
             dampened_from_p0 = True

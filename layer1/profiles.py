@@ -166,6 +166,18 @@ def _validate_profile_name(raw: Any) -> str:
     return norm
 
 
+_ALLOWED_TOP_LEVEL_KEYS = frozenset({"default_profile", "symbol_profiles", "_comment", "comment"})
+_ALLOWED_SINGLE_RULE_KEYS = frozenset({"profile", "effective_from", "fallback"})
+_ALLOWED_SCHEDULE_RULE_KEYS = frozenset({"schedule", "fallback"})
+_ALLOWED_SCHEDULE_ITEM_KEYS = frozenset({"profile", "effective_from"})
+
+
+def _check_allowed_keys(obj: dict[str, Any], allowed: frozenset[str], context: str) -> None:
+    unknown = sorted(k for k in obj.keys() if k not in allowed)
+    if unknown:
+        raise ValueError(f"unknown {context} key(s): {unknown}")
+
+
 def _parse_symbol_rule(raw: Any) -> ScheduledProfileRule:
     """Validate and compile either a static string or a causal time-scheduled rule."""
     if isinstance(raw, str):
@@ -173,6 +185,7 @@ def _parse_symbol_rule(raw: Any) -> ScheduledProfileRule:
 
     if isinstance(raw, dict):
         if "schedule" in raw:
+            _check_allowed_keys(raw, _ALLOWED_SCHEDULE_RULE_KEYS, "schedule rule")
             sched = raw.get("schedule")
             if not isinstance(sched, list) or not sched:
                 raise ValueError("schedule must be a non-empty list")
@@ -181,14 +194,18 @@ def _parse_symbol_rule(raw: Any) -> ScheduledProfileRule:
             for item in sched:
                 if not isinstance(item, dict):
                     raise ValueError("schedule items must be dicts")
+                _check_allowed_keys(item, _ALLOWED_SCHEDULE_ITEM_KEYS, "schedule item")
                 eff_dt = _parse_utc_iso(item.get("effective_from"))
                 pname = _validate_profile_name(item.get("profile"))
                 parsed.append((eff_dt, pname))
             parsed.sort(key=lambda x: x[0])
             return ScheduledProfileRule(default_profile=fb, transitions=tuple(parsed))
 
+        _check_allowed_keys(raw, _ALLOWED_SINGLE_RULE_KEYS, "symbol rule")
         pname = _validate_profile_name(raw.get("profile"))
         if "effective_from" not in raw:
+            if "fallback" in raw:
+                raise ValueError("'fallback' requires 'effective_from'")
             return ScheduledProfileRule(default_profile=pname)
         eff_dt = _parse_utc_iso(raw.get("effective_from"))
         fb = _validate_profile_name(raw.get("fallback", "default"))
@@ -199,6 +216,7 @@ def _parse_symbol_rule(raw: Any) -> ScheduledProfileRule:
         for item in raw:
             if not isinstance(item, dict):
                 raise ValueError("schedule list entries must be dicts")
+            _check_allowed_keys(item, _ALLOWED_SCHEDULE_ITEM_KEYS, "schedule item")
             eff_dt = _parse_utc_iso(item.get("effective_from"))
             pname = _validate_profile_name(item.get("profile"))
             parsed_list.append((eff_dt, pname))
@@ -255,6 +273,7 @@ class ProfileResolver:
             raw = json.loads(self.local_config_path.read_text(encoding="utf-8"))
             if not isinstance(raw, dict):
                 raise ValueError("top-level local profile config must be a JSON object")
+            _check_allowed_keys(raw, _ALLOWED_TOP_LEVEL_KEYS, "top-level config")
 
             parsed_def = (
                 _validate_profile_name(raw["default_profile"])

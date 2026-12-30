@@ -126,6 +126,104 @@ class TestNeutralProfileEngine(unittest.TestCase):
             )
             self.assertEqual(resolver_valid.resolve(coin_bypass), DEFAULT_PROFILE)
 
+    def test_unknown_config_keys_reject_and_atomically_fallback_to_default(self) -> None:
+        """Unknown keys at top-level, symbol rule, or schedule item must fail closed to global default."""
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1) Misspelled 'effective_form' (2099 rule must NEVER activate early; config_valid=False)
+            typo_eff = Path(tmp) / "typo_effective_form.json"
+            typo_eff.write_text(
+                json.dumps(
+                    {
+                        "default_profile": "default",
+                        "symbol_profiles": {
+                            "SYNTH_FUTURE": {
+                                "profile": "high_control_box",
+                                "effective_form": "2099-01-01T00:00:00Z",
+                                "fallback": "default",
+                            }
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            r_typo_eff = ProfileResolver(local_config_path=typo_eff)
+            self.assertFalse(r_typo_eff.config_valid)
+            self.assertEqual(
+                r_typo_eff.resolve(CoinConfig(symbol="SYNTH_FUTURE", binance_symbol="SYNTH_FUTUREUSDT"), as_of=NOW),
+                DEFAULT_PROFILE,
+            )
+
+            # 2) Misspelled top-level 'symbol_profile' (missing 's') with non-default default_profile ->
+            #    ENTIRE resolver must atomically fall back to global default!
+            typo_top = Path(tmp) / "typo_top_level.json"
+            typo_top.write_text(
+                json.dumps(
+                    {
+                        "default_profile": "high_control_box",
+                        "symbol_profile": {"SYNTH_A": "pullback_no_chase"},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            r_typo_top = ProfileResolver(local_config_path=typo_top)
+            self.assertFalse(r_typo_top.config_valid)
+            self.assertEqual(
+                r_typo_top.resolve(CoinConfig(symbol="SYNTH_A", binance_symbol="SYNTH_AUSDT"), as_of=NOW),
+                DEFAULT_PROFILE,
+            )
+            self.assertEqual(
+                r_typo_top.resolve(CoinConfig(symbol="ANY_OTHER", binance_symbol="ANY_OTHERUSDT"), as_of=NOW),
+                DEFAULT_PROFILE,
+            )
+
+            # 3) Unknown key inside a schedule item -> atomic fallback to global default
+            typo_sched = Path(tmp) / "typo_sched_item.json"
+            typo_sched.write_text(
+                json.dumps(
+                    {
+                        "default_profile": "pullback_no_chase",
+                        "symbol_profiles": {
+                            "SYNTH_S": {
+                                "fallback": "default",
+                                "schedule": [
+                                    {
+                                        "effective_from": "2026-12-01T00:00:00Z",
+                                        "profile": "high_control_box",
+                                        "extra_unknown": True,
+                                    }
+                                ],
+                            }
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            r_typo_sched = ProfileResolver(local_config_path=typo_sched)
+            self.assertFalse(r_typo_sched.config_valid)
+            self.assertEqual(
+                r_typo_sched.resolve(CoinConfig(symbol="SYNTH_S", binance_symbol="SYNTH_SUSDT"), as_of=NOW),
+                DEFAULT_PROFILE,
+            )
+
+            # 4) Whitelisted '_comment' top-level metadata key remains valid
+            commented = Path(tmp) / "commented.json"
+            commented.write_text(
+                json.dumps(
+                    {
+                        "_comment": "Neutral local profile mapping",
+                        "default_profile": "default",
+                        "symbol_profiles": {"SYNTH_OK": "oi_expanding_breakout"},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            r_ok = ProfileResolver(local_config_path=commented)
+            self.assertTrue(r_ok.config_valid)
+            self.assertEqual(
+                r_ok.resolve(CoinConfig(symbol="SYNTH_OK", binance_symbol="SYNTH_OKUSDT"), as_of=NOW).name,
+                "oi_expanding_breakout",
+            )
+
     def test_real_symbol_causal_effective_from_schedule(self) -> None:
         """Real symbol key supports causal effective_from switching without fake aliases."""
         with tempfile.TemporaryDirectory() as tmp:
@@ -300,7 +398,7 @@ class TestNeutralProfileEngine(unittest.TestCase):
         launch_scorer = LaunchScorer()
         thresholds = Layer1Thresholds()
 
-        # 1) Climax drain top -> P0 + hard_exit
+        # 1) Climax drain top -> P0 + hard_exit (strictly requires native timestamp-aligned OI)
         climax = _snap(
             price=15.4,
             low_30d=1.0,
@@ -315,6 +413,8 @@ class TestNeutralProfileEngine(unittest.TestCase):
                 "bar4h_change_pct": -30.4,
                 "oi_change_24h_pct": -24.6,
                 "oi_change_48h_pct": -51.4,
+                "oi_change_24h_native_pct": -24.6,
+                "oi_change_48h_native_pct": -51.4,
                 "ls_change_24h_pct": 25.0,
             },
         )
@@ -337,6 +437,8 @@ class TestNeutralProfileEngine(unittest.TestCase):
                 "bar4h_change_pct": -28.0,
                 "oi_change_24h_pct": 38.0,
                 "oi_change_48h_pct": 25.0,
+                "oi_change_24h_native_pct": 38.0,
+                "oi_change_48h_native_pct": 25.0,
                 "ls_change_24h_pct": 120.0,
             },
         )
@@ -357,6 +459,8 @@ class TestNeutralProfileEngine(unittest.TestCase):
                 "bar4h_change_pct": -25.0,
                 "oi_change_24h_pct": 63.0,
                 "oi_change_48h_pct": 120.0,
+                "oi_change_24h_native_pct": 63.0,
+                "oi_change_48h_native_pct": 120.0,
             },
         )
         r_gb = risk_scorer.evaluate(guil_bottom, [], thresholds, profile=prof)
@@ -439,7 +543,7 @@ class TestNeutralProfileEngine(unittest.TestCase):
         self.assertEqual(l_b.stage, "IGNITION")
 
     def test_washout_shield_requires_strict_non_null_telemetry(self) -> None:
-        """Missing OI or TLS telemetry must NEVER trigger washout dampening from P0."""
+        """Washout shield & v3.1 risk branches must require native/aligned telemetry and reject legacy/USD fallbacks."""
         prof = get_profile("oi_expanding_breakout")
         scorer = RiskScorer()
         thresholds = Layer1Thresholds()
@@ -452,22 +556,118 @@ class TestNeutralProfileEngine(unittest.TestCase):
             "bar4h_change_pct": -6.5,
             "oi_change_24h_pct": -13.5,
             "oi_change_48h_pct": -0.1,
+            "oi_change_24h_native_pct": -13.5,
+            "oi_change_48h_native_pct": -0.1,
             "ls_change_24h_pct": 35.0,
             "tls_change_24h_pct": 2.0,
             "tls_change_48h_pct": 4.0,
+            "tls_change_24h_aligned_pct": 2.0,
+            "tls_change_48h_aligned_pct": 4.0,
         }
         snap_ok = _snap(price=0.17, low_30d=0.08, high_30d=0.24, global_ls=1.07, top_ls=2.47, ms=dict(full_ms))
         r_ok = scorer.evaluate(snap_ok, [], thresholds, profile=prof)
         self.assertEqual(r_ok.tier, "P1")
         self.assertTrue(r_ok.dampened_from_p0)
 
-        # Missing tls_24h -> strict non-null check fails -> stays P0!
-        ms_missing_tls = dict(full_ms)
-        del ms_missing_tls["tls_change_24h_pct"]
-        snap_missing = _snap(price=0.17, low_30d=0.08, high_30d=0.24, global_ls=1.07, top_ls=2.47, ms=ms_missing_tls)
-        r_miss = scorer.evaluate(snap_missing, [], thresholds, profile=prof)
-        self.assertEqual(r_miss.tier, "P0")
-        self.assertFalse(r_miss.dampened_from_p0)
+        # Fault-injection 1: aligned TLS + native 24h/48h OI are None, while legacy USD OI & legacy TLS (+2%/+4%) exist ->
+        # MUST stay P0 and NEVER downgrade to P1!
+        ms_legacy_usd_only = {
+            "regime_4h": "bearish",
+            "two_4h_below_ema20": True,
+            "two_4h_below_ema50": True,
+            "high_72h": 0.24,
+            "bar4h_change_pct": -6.5,
+            "oi_change_unit": "usd_notional_fallback",
+            "oi_change_24h_pct": -13.5,
+            "oi_change_48h_pct": -0.1,
+            "oi_change_24h_native_pct": None,
+            "oi_change_48h_native_pct": None,
+            "ls_change_24h_pct": 35.0,
+            "tls_change_24h_pct": 2.0,
+            "tls_change_48h_pct": 4.0,
+            "tls_change_24h_aligned_pct": None,
+            "tls_change_48h_aligned_pct": None,
+        }
+        r_legacy = scorer.evaluate(
+            _snap(price=0.17, low_30d=0.08, high_30d=0.24, global_ls=1.07, top_ls=2.47, ms=ms_legacy_usd_only),
+            [],
+            thresholds,
+            profile=prof,
+        )
+        self.assertEqual(r_legacy.tier, "P0")
+        self.assertFalse(r_legacy.dampened_from_p0)
+
+        # Fault-injection 2: native OI present, but aligned TLS missing (legacy TLS still +2%/+4%) -> MUST stay P0!
+        ms_missing_aligned_tls = dict(full_ms)
+        ms_missing_aligned_tls["tls_change_24h_aligned_pct"] = None
+        r_miss_tls = scorer.evaluate(
+            _snap(price=0.17, low_30d=0.08, high_30d=0.24, global_ls=1.07, top_ls=2.47, ms=ms_missing_aligned_tls),
+            [],
+            thresholds,
+            profile=prof,
+        )
+        self.assertEqual(r_miss_tls.tier, "P0")
+        self.assertFalse(r_miss_tls.dampened_from_p0)
+
+        # Fault-injection 3: aligned TLS present, but native 48h OI missing -> MUST stay P0!
+        ms_missing_nat_oi = dict(full_ms)
+        ms_missing_nat_oi["oi_change_48h_native_pct"] = None
+        r_miss_oi = scorer.evaluate(
+            _snap(price=0.17, low_30d=0.08, high_30d=0.24, global_ls=1.07, top_ls=2.47, ms=ms_missing_nat_oi),
+            [],
+            thresholds,
+            profile=prof,
+        )
+        self.assertEqual(r_miss_oi.tier, "P0")
+        self.assertFalse(r_miss_oi.dampened_from_p0)
+
+        # Fault-injection 4: climax_drain_top & guillotine reject USD/legacy-only OI when native fields are None
+        box_prof = get_profile("high_control_box")
+        climax_no_native = _snap(
+            price=15.4,
+            low_30d=1.0,
+            high_30d=22.2,
+            global_ls=0.52,
+            top_ls=1.07,
+            funding_rate=-0.0114,
+            ms={
+                "regime_4h": "bullish",
+                "ema20_4h": 13.0,
+                "high_72h": 22.2,
+                "bar4h_change_pct": -30.4,
+                "oi_change_unit": "usd_notional_fallback",
+                "oi_change_24h_pct": -24.6,
+                "oi_change_48h_pct": -51.4,
+                "oi_change_24h_native_pct": None,
+                "oi_change_48h_native_pct": None,
+            },
+        )
+        self.assertNotIn(
+            "struct_climax_drain_top",
+            {f.code for f in scorer.evaluate(climax_no_native, [], thresholds, profile=box_prof).factors},
+        )
+
+        guil_no_native = _snap(
+            price=6.7,
+            low_30d=2.0,
+            high_30d=11.5,
+            global_ls=1.98,
+            top_ls=0.90,
+            ms={
+                "regime_4h": "neutral",
+                "ema20_4h": 9.5,
+                "high_72h": 11.5,
+                "bar4h_change_pct": -28.0,
+                "oi_change_unit": "usd_notional_fallback",
+                "oi_change_24h_pct": 38.0,
+                "oi_change_24h_native_pct": None,
+                "ls_change_24h_pct": 120.0,
+            },
+        )
+        self.assertNotIn(
+            "struct_guillotine_oi_surge",
+            {f.code for f in scorer.evaluate(guil_no_native, [], thresholds, profile=box_prof).factors},
+        )
 
     def test_pullback_no_chase_and_wide_oi_washout_profiles(self) -> None:
         launch_scorer = LaunchScorer()

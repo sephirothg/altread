@@ -350,6 +350,8 @@ class TestMicrostructureSignals(unittest.TestCase):
         # while legacy 984a6cd positional fields remain intact for default profile compatibility.
         self.assertIsNone(stealth.tls_prev_24h_aligned)
         self.assertIsNone(stealth.tls_change_12h_aligned_pct)
+        self.assertIsNone(stealth.oi_change_24h_native_pct)
+        self.assertIsNone(stealth.oi_change_48h_native_pct)
         self.assertIsNone(stealth.oi_change_72h_native_pct)
         self.assertIsNotNone(stealth.px_change_24h_pct)
         self.assertAlmostEqual(ms["tls_now"], stealth.tls_now)
@@ -410,8 +412,9 @@ class TestMicrostructureSignals(unittest.TestCase):
         self.assertAlmostEqual(stealth.tls_prev_24h_aligned or 0.0, 1.20, places=3)
         self.assertAlmostEqual(stealth.tls_change_24h_aligned_pct or 0.0, 25.0, places=2)
         self.assertAlmostEqual(stealth.tls_change_48h_aligned_pct or 0.0, 50.0, places=2)
-        # Timestamp-aligned strictly native 24h/72h OI & 24h price change
+        # Timestamp-aligned strictly native 24h/48h/72h OI & 24h price change
         self.assertAlmostEqual(stealth.oi_change_72h_native_pct or 0.0, -25.0, places=2)
+        self.assertAlmostEqual(stealth.oi_change_48h_native_pct or 0.0, -11.76, places=1)
         self.assertAlmostEqual(stealth.oi_change_24h_native_pct or 0.0, -11.76, places=1)
         self.assertAlmostEqual(stealth.px_change_24h_pct or 0.0, 15.0, places=2)
 
@@ -446,6 +449,7 @@ class TestMicrostructureSignals(unittest.TestCase):
         assert stealth is not None
         self.assertEqual(stealth.oi_change_unit, "usd_notional_fallback")
         self.assertIsNone(stealth.oi_change_24h_native_pct)
+        self.assertIsNone(stealth.oi_change_48h_native_pct)
         self.assertIsNone(stealth.oi_change_72h_native_pct)
 
     def test_native_coin_oi_ignores_price_inflation_and_detects_2x4h_ema_break(self) -> None:

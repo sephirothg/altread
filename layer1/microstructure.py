@@ -123,6 +123,7 @@ class Stealth12hMetrics:
     oi_change_24h_pct: float | None = None
     oi_change_48h_pct: float | None = None
     oi_change_24h_native_pct: float | None = None
+    oi_change_48h_native_pct: float | None = None
     oi_change_72h_native_pct: float | None = None
     oi_native_now: float | None = None
     oi_change_unit: str = "native_coin"
@@ -655,8 +656,9 @@ class LiveMicrostructureClient(MicrostructureDataClient):
                 oi_48h_start = _extract_oi(oi_hist[-48], oi_key)
                 if oi_48h_start > 0:
                     oi_chg_48h = round((oi_end / oi_48h_start - 1.0) * 100.0, 2)
-            # Strictly native-coin & timestamp-aligned 24h / 72h OI changes (never mixes USD notional!)
+            # Strictly native-coin & timestamp-aligned 24h / 48h / 72h OI changes (never mixes USD notional!)
             oi_chg_24h_native: float | None = None
+            oi_chg_48h_native: float | None = None
             oi_chg_72h_native: float | None = None
             if oi_native_end is not None and oi_native_end > 0:
                 try:
@@ -671,6 +673,18 @@ class LiveMicrostructureClient(MicrostructureDataClient):
                         oi_chg_24h_native = round((oi_native_end / oi_24h_nat_start - 1.0) * 100.0, 2)
                 except Exception:
                     oi_chg_24h_native = None
+                try:
+                    oi_48h_nat_start = lookup_series_value_at_hours_ago(
+                        oi_hist,
+                        "sumOpenInterest",
+                        48.0,
+                        max_staleness_hours=6.0,
+                        require_timestamp=True,
+                    )
+                    if oi_48h_nat_start is not None and oi_48h_nat_start > 0:
+                        oi_chg_48h_native = round((oi_native_end / oi_48h_nat_start - 1.0) * 100.0, 2)
+                except Exception:
+                    oi_chg_48h_native = None
                 try:
                     oi_72h_nat_start = lookup_series_value_at_hours_ago(
                         oi_hist,
@@ -817,6 +831,7 @@ class LiveMicrostructureClient(MicrostructureDataClient):
                 oi_change_24h_pct=oi_chg_24h,
                 oi_change_48h_pct=oi_chg_48h,
                 oi_change_24h_native_pct=oi_chg_24h_native,
+                oi_change_48h_native_pct=oi_chg_48h_native,
                 oi_change_72h_native_pct=oi_chg_72h_native,
                 oi_native_now=round(oi_native_end, 2) if oi_native_end is not None else None,
                 oi_change_unit=oi_unit,
@@ -976,6 +991,7 @@ class MicrostructureSignalProvider(SignalProvider):
                     "oi_change_24h_pct": stealth.oi_change_24h_pct,
                     "oi_change_48h_pct": stealth.oi_change_48h_pct,
                     "oi_change_24h_native_pct": stealth.oi_change_24h_native_pct,
+                    "oi_change_48h_native_pct": stealth.oi_change_48h_native_pct,
                     "oi_change_72h_native_pct": stealth.oi_change_72h_native_pct,
                     "oi_native_now": stealth.oi_native_now,
                     "oi_change_unit": stealth.oi_change_unit,
