@@ -11,6 +11,7 @@ from config.watchlist import CoinConfig
 from layer1.adaptive import compute_adaptive_thresholds
 from layer1.extensions import AnomalyRule
 from layer1.launch_scorer import LaunchScorer
+from layer1.profiles import ProfileResolver
 from layer1.risk_scorer import RiskScorer
 from layer1.rules import build_default_rules
 from utils.models import AnomalyHit, MarketSnapshot, TriggerEvent
@@ -28,6 +29,7 @@ class AnomalyDetector:
         rules: Sequence[AnomalyRule] | None = None,
         risk_scorer: RiskScorer | None = None,
         launch_scorer: LaunchScorer | None = None,
+        profile_resolver: ProfileResolver | None = None,
     ) -> None:
         self.config = config
         self._rules: list[AnomalyRule] = (
@@ -35,6 +37,7 @@ class AnomalyDetector:
         )
         self.risk_scorer = risk_scorer or RiskScorer()
         self.launch_scorer = launch_scorer or LaunchScorer()
+        self.profile_resolver = profile_resolver or ProfileResolver()
         self._history: dict[str, deque[MarketSnapshot]] = {}
         # Tracks last emitted P0 and P1 event-merge state per symbol so an active wave
         # does not oscillate P0<->P1 and re-broadcast repeatedly.
@@ -79,8 +82,14 @@ class AnomalyDetector:
                 anomalies.append(hit)
 
         adaptive = compute_adaptive_thresholds(snapshot, coin)
+        profile = self.profile_resolver.resolve(coin)
         risk = self.risk_scorer.evaluate(
-            snapshot, prior_snapshots, effective_thresholds, coin=coin, adaptive=adaptive
+            snapshot,
+            prior_snapshots,
+            effective_thresholds,
+            coin=coin,
+            adaptive=adaptive,
+            profile=profile,
         )
         risk_dict = risk.to_dict()
         now_s = snapshot.timestamp.timestamp()
@@ -196,6 +205,7 @@ class AnomalyDetector:
             risk_assessment=risk_dict,
             coin=coin,
             adaptive=adaptive,
+            profile=profile,
         )
         launch_dict = launch.to_dict()
         snapshot.extra_signals["launch_assessment"] = launch_dict
@@ -339,6 +349,7 @@ class AnomalyDetector:
             "risk_assessment": risk_dict,
             "launch_assessment": launch_dict,
             "adaptive_thresholds": adaptive_dict,
+            "microstructure_profile": profile.name,
         }
         return TriggerEvent(
             symbol=coin.symbol,

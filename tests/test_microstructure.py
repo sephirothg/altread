@@ -345,6 +345,70 @@ class TestMicrostructureSignals(unittest.TestCase):
         self.assertAlmostEqual(ms["taker_net_24h_usd"], -480_000.0)
         self.assertAlmostEqual(ms["taker_sell_share_24h_pct"], 60.0)
         self.assertEqual(ms["oi_change_unit"], "native_coin")
+        self.assertAlmostEqual(stealth.tls_now or 0.0, 1.50 - 49 * 0.002, places=3)
+        self.assertIsNotNone(stealth.tls_prev_24h)
+        self.assertIsNotNone(stealth.tls_change_12h_pct)
+        self.assertIsNotNone(stealth.px_change_24h_pct)
+        self.assertAlmostEqual(ms["tls_now"], stealth.tls_now)
+        self.assertEqual(ms["tls_prev_24h"], stealth.tls_prev_24h)
+        self.assertEqual(ms["tls_change_12h_pct"], stealth.tls_change_12h_pct)
+        self.assertEqual(ms["px_change_24h_pct"], stealth.px_change_24h_pct)
+        self.assertEqual(len(seen_params), 4)
+
+    def test_timestamp_aligned_lookups_handle_gaps_without_breaking_24h_48h(self) -> None:
+        """Timestamp alignment must match real elapsed hours and isolate 12h gaps from 24h/48h."""
+        t0 = 1_767_225_600_000  # arbitrary epoch ms
+        hr = 3_600_000
+
+        # 25 closed+live 1h klines with real timestamps; bar at t0+0 has open=100, last closed bar close=115 (+15%)
+        klines_1h = [
+            [t0 + i * hr, "100" if i == 0 else "110", "116", "99", "115" if i == 23 else "110",
+             "1000", 0, "100000", 100, "500", "50000", "0"]
+            for i in range(25)
+        ]
+        # 75h OI series with real timestamps (native OI drops from 1000 at t-72h to 750 at t_now => -25%)
+        oi_hist = [
+            {
+                "timestamp": t0 + i * hr,
+                "sumOpenInterest": str(1000.0 if i <= 2 else 750.0),
+                "sumOpenInterestValue": str(100_000.0 if i <= 2 else 75_000.0),
+            }
+            for i in range(75)
+        ]
+        # TLS series with a large 10-hour GAP around t_now - 12h (missing bars i=32..42),
+        # while t_now - 24h (i=25, val=1.20) and t_now - 48h (i=1, val=1.00) are intact and t_now (i=49, val=1.50)!
+        tls_hist = []
+        for i in range(50):
+            if 32 <= i <= 42:
+                continue  # 11-hour gap right across the 12h lookback target (i=37)
+            val = 1.00 if i <= 5 else (1.20 if i <= 30 else 1.50)
+            tls_hist.append({"timestamp": t0 + i * hr, "longShortRatio": str(val)})
+
+        class _GapMockClient(LiveMicrostructureClient):
+            def _get_json(self, path, params):
+                if path == "/fapi/v1/klines":
+                    return klines_1h
+                if path == "/futures/data/openInterestHist":
+                    return oi_hist
+                if path == "/futures/data/globalLongShortAccountRatio":
+                    return [{"timestamp": t0 + i * hr, "longShortRatio": "1.10"} for i in range(50)]
+                if path == "/futures/data/topLongShortPositionRatio":
+                    return tls_hist
+                return []
+
+        client = _GapMockClient()
+        stealth = client.fetch_12h_stealth_metrics("DEMO_GAPUSDT")
+        self.assertIsNotNone(stealth)
+        assert stealth is not None
+        # 12h gap returns None cleanly WITHOUT aborting 24h or 48h!
+        self.assertAlmostEqual(stealth.tls_now or 0.0, 1.50, places=3)
+        self.assertIsNone(stealth.tls_change_12h_pct)
+        self.assertAlmostEqual(stealth.tls_prev_24h or 0.0, 1.20, places=3)
+        self.assertAlmostEqual(stealth.tls_change_24h_pct or 0.0, 25.0, places=2)
+        self.assertAlmostEqual(stealth.tls_change_48h_pct or 0.0, 50.0, places=2)
+        # Timestamp-aligned 72h OI & 24h price change
+        self.assertAlmostEqual(stealth.oi_change_72h_pct or 0.0, -25.0, places=2)
+        self.assertAlmostEqual(stealth.px_change_24h_pct or 0.0, 15.0, places=2)
 
     def test_native_coin_oi_ignores_price_inflation_and_detects_2x4h_ema_break(self) -> None:
         """Native coin OI must NOT inflate with price; 2 consecutive closed 4H < EMA20/50 detected."""

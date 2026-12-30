@@ -29,6 +29,7 @@ from typing import Any
 from config.settings import Layer1Thresholds
 from config.watchlist import CoinConfig
 from layer1.adaptive import AdaptiveThresholds, compute_adaptive_thresholds
+from layer1.profiles import DEFAULT_PROFILE, MicrostructureProfile
 from utils.models import MarketSnapshot
 
 
@@ -76,6 +77,8 @@ class RiskAssessment:
                     "cross_exchange_spot_dump",
                     "cross_exchange_spot_dump_extreme",
                     "struct_flash_crash_break",
+                    "struct_climax_drain_top",
+                    "struct_guillotine_oi_surge",
                 } for f in self.factors)
             ),
             "tier": self.tier,
@@ -120,7 +123,9 @@ class RiskScorer:
         *,
         coin: CoinConfig | None = None,
         adaptive: AdaptiveThresholds | None = None,
+        profile: MicrostructureProfile | None = None,
     ) -> RiskAssessment:
+        prof = profile or DEFAULT_PROFILE
         factors: list[RiskFactorHit] = []
         prev = history[-1] if history else None
         oldest = history[0] if history else None
@@ -188,15 +193,36 @@ class RiskScorer:
         )
         cx_warn_discount = bool(cx_valid and eff_prem >= 4.0)
 
-        # Extract native OI & 1h on-chain early (needed for flash-crash fast-track & TLS relaxation)
+        # Extract native OI, positioning, funding, & 1h on-chain early
         oi_24h = _sf(ms.get("oi_change_24h_pct"))
         oi_48h = _sf(ms.get("oi_change_48h_pct"))
+        oi_72h = _sf(ms.get("oi_change_72h_pct"))
+        ls_24h = _sf(ms.get("ls_change_24h_pct"))
+        ls_48h = _sf(ms.get("ls_change_48h_pct"))
+        max_ls_12h = _sf(ms.get("max_ls_surge_12h_pct"))
+        gls_now = _sf(ms.get("gls_now")) or snapshot.long_short_ratio
+        gls_prev_24h = _sf(ms.get("gls_prev_24h"))
+        gls_crossed_1_12h = bool(ms.get("gls_crossed_1_recent_12h"))
+        tls_now = (
+            snapshot.top_trader_long_short_ratio
+            if snapshot.top_trader_long_short_ratio is not None
+            else _sf(ms.get("tls_now"))
+        )
+        tls_24h = _sf(ms.get("tls_change_24h_pct"))
+        tls_48h = _sf(ms.get("tls_change_48h_pct"))
+        fr_now = snapshot.funding_rate
+
+        gls_surge_candidates = [v for v in (ls_24h, ls_48h, max_ls_12h) if v is not None]
+        max_gls_surge = max(gls_surge_candidates) if gls_surge_candidates else None
+        tls_candidates = [v for v in (tls_24h, tls_48h) if v is not None]
+        max_tls_chg = max(tls_candidates) if tls_candidates else None
+
         in_pct = float(onchain.get("realized_1h_pct", onchain.get("cex_inflow_pct") or 0.0)) if onchain else 0.0
         in_usd = float(onchain.get("realized_1h_usd", onchain.get("cex_inflow_usd") or 0.0)) if onchain else 0.0
         has_severe_onchain = in_usd >= adaptive.onchain_1h_severe_usd
 
         # ------------------------------------------------------------------
-        # Dimension 1: Structural Breakdown (2x closed 4H < EMA20/50 OR Flash-Crash)
+        # Dimension 1: Structural Breakdown (2x closed 4H < EMA20/50 OR Fast-Track)
         # ------------------------------------------------------------------
         regime_4h = str(ms.get("regime_4h") or "unknown")
         ema20_4h = _sf(ms.get("ema20_4h"))
@@ -219,6 +245,83 @@ class RiskScorer:
             or two_4h_e50
         )
 
+        # Profile-gated Channel A fast-track (Climax Drain Top): parabolic vertical blowoff
+        # collapsing >= -20% in one 4H bar while native OI drains violently (48h <= -35%, 24h <= -18%).
+        climax_drain_top = bool(
+            prof.enable_climax_drain_top
+            and max_72h_mult_30d is not None
+            and max_72h_mult_30d >= 3.0
+            and bar4h_chg is not None
+            and bar4h_chg <= -20.0
+            and drawdown_72h_pct is not None
+            and drawdown_72h_pct <= -20.0
+            and oi_48h is not None
+            and oi_48h <= -35.0
+            and oi_24h is not None
+            and oi_24h <= -18.0
+            and (
+                (
+                    below_ema20
+                    and (
+                        (fr_now is not None and fr_now <= -0.0030)
+                        or (
+                            tls_now is not None
+                            and tls_now < 1.05
+                            and tls_48h is not None
+                            and tls_48h <= -10.0
+                        )
+                    )
+                )
+                or (
+                    bar4h_chg <= -25.0
+                    and oi_48h <= -45.0
+                    and fr_now is not None
+                    and fr_now <= -0.0050
+                )
+            )
+        )
+
+        # Profile-gated Channel B fast-track (Depth-Guarded Guillotine OI-Surge):
+        # requires drawdown not already exhausted (> guillotine_max_drawdown_72h_pct, e.g. > -65%)
+        # and optionally live high zone (mult_30d >= 1.8) to prevent bottom-of-crash P0 spam.
+        guillotine_depth_ok = bool(
+            drawdown_72h_pct is not None
+            and drawdown_72h_pct > prof.guillotine_max_drawdown_72h_pct
+            and (
+                not prof.guillotine_require_live_high_zone
+                or (mult_30d is not None and mult_30d >= 1.8)
+            )
+        )
+        retail_crowded_knife_catch = bool(
+            (gls_now is not None and gls_now >= 1.80)
+            or (
+                gls_now is not None
+                and gls_now >= 1.35
+                and max_gls_surge is not None
+                and max_gls_surge >= 25.0
+            )
+        )
+        whales_not_defending_guillotine = bool(
+            tls_now is None
+            or tls_now < 1.35
+            or (gls_now is not None and tls_now < gls_now)
+        )
+        guillotine_oi_surge = bool(
+            prof.enable_guillotine_fast_track
+            and guillotine_depth_ok
+            and oi_24h is not None
+            and oi_24h >= 25.0
+            and retail_crowded_knife_catch
+            and whales_not_defending_guillotine
+        )
+        guillotine_flash_break = bool(
+            high_zone
+            and bar4h_chg is not None
+            and bar4h_chg <= -15.0
+            and (below_ema20 or (drawdown_72h_pct is not None and drawdown_72h_pct <= -22.0))
+            and guillotine_oi_surge
+        )
+
         # Flash-crash fast-track: do not wait 8h-60h for a 2nd 4H bar during a violent -15%+ rug bar
         # backed by acute native OI withdrawal (<= -15%) or severe 1h on-chain/spot dump!
         flash_crash_capital_ok = bool(
@@ -236,7 +339,35 @@ class RiskScorer:
         )
 
         dim_structure = False
-        if flash_crash_break:
+        if climax_drain_top:
+            dim_structure = True
+            factors.append(
+                RiskFactorHit(
+                    code="struct_climax_drain_top",
+                    points=3,
+                    label_zh=f"高位高潮抽血急崩({bar4h_chg:+.1f}%·48h OI {oi_48h:+.0f}%)",
+                    detail=(
+                        f"Climax drain top 4H {bar4h_chg:+.2f}%, 48h OI {oi_48h:+.1f}%, "
+                        f"24h OI {oi_24h:+.1f}%, funding={fr_now}"
+                    ),
+                    dimension="structure",
+                )
+            )
+        elif guillotine_flash_break:
+            dim_structure = True
+            factors.append(
+                RiskFactorHit(
+                    code="struct_guillotine_oi_surge",
+                    points=3,
+                    label_zh=f"高位急跌增仓核砸({bar4h_chg:+.1f}%·24h OI {oi_24h:+.0f}%)",
+                    detail=(
+                        f"Guillotine breakdown 4H {bar4h_chg:+.2f}% with 24h native OI "
+                        f"{oi_24h:+.1f}% and crowded retail GLS={gls_now}"
+                    ),
+                    dimension="structure",
+                )
+            )
+        elif flash_crash_break:
             dim_structure = True
             factors.append(
                 RiskFactorHit(
@@ -332,20 +463,6 @@ class RiskScorer:
         # within trailing 12h stagger window, or fresh cross > 1.0; TLS check relaxed
         # on heavy OI unwind <= -20% / 24h <= -15% with 2x4H EMA breakdown)
         # ------------------------------------------------------------------
-        ls_24h = _sf(ms.get("ls_change_24h_pct"))
-        ls_48h = _sf(ms.get("ls_change_48h_pct"))
-        max_ls_12h = _sf(ms.get("max_ls_surge_12h_pct"))
-        gls_now = _sf(ms.get("gls_now")) or snapshot.long_short_ratio
-        gls_prev_24h = _sf(ms.get("gls_prev_24h"))
-        gls_crossed_1_12h = bool(ms.get("gls_crossed_1_recent_12h"))
-        tls_24h = _sf(ms.get("tls_change_24h_pct"))
-        tls_48h = _sf(ms.get("tls_change_48h_pct"))
-
-        gls_surge_candidates = [v for v in (ls_24h, ls_48h, max_ls_12h) if v is not None]
-        max_gls_surge = max(gls_surge_candidates) if gls_surge_candidates else None
-        tls_candidates = [v for v in (tls_24h, tls_48h) if v is not None]
-        max_tls_chg = max(tls_candidates) if tls_candidates else None
-
         gls_crossed_1 = bool(
             gls_crossed_1_12h
             or (
@@ -354,11 +471,18 @@ class RiskScorer:
                 and gls_prev_24h < 1.0 <= gls_now
             )
         )
+        has_oi_72h_unwind = bool(
+            prof.enable_oi_72h_unwind
+            and oi_72h is not None
+            and oi_72h <= prof.oi_72h_unwind_threshold_pct
+            and (oi_24h is None or oi_24h <= -6.0)
+        )
         heavy_unwind_with_break = bool(
             (two_4h_e20 or two_4h_e50)
             and (
                 (oi_48h is not None and oi_48h <= -20.0)
                 or (oi_24h is not None and oi_24h <= -15.0)
+                or has_oi_72h_unwind
             )
         )
         tls_not_following = (
@@ -367,19 +491,32 @@ class RiskScorer:
             or max_tls_chg < 15.0
             or (max_gls_surge is not None and max_tls_chg < max_gls_surge * 0.5)
         )
+        crowded_bagholder_on_72h_unwind = bool(
+            has_oi_72h_unwind
+            and two_4h_e50
+            and gls_now is not None
+            and gls_now >= 1.65
+            and tls_not_following
+        )
 
         dim_chips = False
-        if ((max_gls_surge is not None and max_gls_surge >= 20.0) or gls_crossed_1) and tls_not_following:
+        if (
+            ((max_gls_surge is not None and max_gls_surge >= 20.0) or gls_crossed_1)
+            and tls_not_following
+        ) or crowded_bagholder_on_72h_unwind:
             dim_chips = True
             if max_gls_surge is not None and max_gls_surge >= 20.0:
                 suffix = "，重撤仓确认" if heavy_unwind_with_break else "，大户未跟"
                 lbl = f"散户多空比飙升({max_gls_surge:+.0f}%{suffix})"
                 det = f"Retail GLS surged {max_gls_surge:+.1f}% (TLS {max_tls_chg if max_tls_chg is not None else 'NA'})"
-            else:
+            elif gls_crossed_1:
                 prev_s = f"{gls_prev_24h:.2f}→" if gls_prev_24h is not None else ""
                 now_s = f"{gls_now:.2f}" if gls_now is not None else ">1.0"
                 lbl = f"散户多空比上穿1.0接盘({prev_s}{now_s})"
                 det = f"Retail GLS crossed above 1.0 ({prev_s}{now_s})"
+            else:
+                lbl = f"高位散户拥挤套牢(GLS={gls_now:.2f})+72h持续撤仓"
+                det = f"Crowded retail GLS={gls_now:.2f} during 72h native OI unwind ({oi_72h:+.1f}%)"
             factors.append(
                 RiskFactorHit(
                     code="retail_gls_surge_handoff",
@@ -391,7 +528,7 @@ class RiskScorer:
             )
 
         # ------------------------------------------------------------------
-        # Dimension 3: Capital / Native-OI (48h & 24h Acute) / Spot or On-Chain
+        # Dimension 3: Capital / Native-OI (48h, 24h Acute, Profile 72h/Guillotine) / Spot or On-Chain
         # ------------------------------------------------------------------
         dim_capital = False
         has_oi_48h_unwind = bool(oi_48h is not None and oi_48h <= -15.0)
@@ -400,13 +537,19 @@ class RiskScorer:
             and oi_24h <= -12.0
             and (drawdown_72h_pct is None or drawdown_72h_pct <= -10.0)
         )
-        has_short_waterfall = bool(
+        post_ema50_waterfall = bool(
             (two_4h_e50 or (two_4h_e20 and regime_4h == "bearish"))
             and (
                 (oi_48h is not None and oi_48h >= 15.0)
                 or (oi_24h is not None and oi_24h >= 15.0)
             )
         )
+        high_alt_guillotine_waterfall = bool(
+            (two_4h_e20 or guillotine_flash_break)
+            and (drawdown_72h_pct is not None and drawdown_72h_pct <= -18.0)
+            and guillotine_oi_surge
+        )
+        has_short_waterfall = bool(post_ema50_waterfall or high_alt_guillotine_waterfall)
 
         # 3A) 48h native-coin OI net withdrawal (<= -15%)
         if has_oi_48h_unwind:
@@ -429,6 +572,18 @@ class RiskScorer:
                     points=2,
                     label_zh=f"24h币本位持仓急撤({oi_24h:+.1f}%)",
                     detail=f"24h acute native-coin OI contracted {oi_24h:+.2f}% (dd72h={drawdown_72h_pct})",
+                    dimension="capital",
+                )
+            )
+        # 3B-ext) Profile-gated 72h native-coin OI unwind (<= -22% with active 24h drop)
+        elif has_oi_72h_unwind:
+            dim_capital = True
+            factors.append(
+                RiskFactorHit(
+                    code="oi_native_72h_unwind",
+                    points=2,
+                    label_zh=f"72h币本位持仓持续撤离({oi_72h:+.1f}%)",
+                    detail=f"72h native-coin OI contracted {oi_72h:+.2f}% (24h={oi_24h})",
                     dimension="capital",
                 )
             )
@@ -625,6 +780,10 @@ class RiskScorer:
             note_zh = f"当根4H暴力反包({bar4h_chg:+.1f}%)，拦截滞后洗盘警报"
         elif cx_nuclear_dump:
             tier = "P0"
+        elif climax_drain_top and memory_high_zone_p0_ok:
+            tier = "P0"
+        elif guillotine_flash_break and memory_high_zone_p0_ok:
+            tier = "P0"
         elif flash_crash_break and memory_high_zone_p0_ok:
             tier = "P0"
         elif high_zone and has_pullback and resonance_dims == 3 and active_selloff_momentum:
@@ -640,7 +799,7 @@ class RiskScorer:
                 tier = "P0"
         elif high_zone and cx_critical_dump and (dim_structure or dim_chips or has_severe_onchain):
             tier = "P0"
-        elif flash_crash_break:
+        elif climax_drain_top or guillotine_flash_break or flash_crash_break:
             tier = "P1"
             dampened_from_p0 = True
             note_zh = "72h记忆高位区急杀未创24h新低且无24h撤仓加速，降级P1观察"
@@ -667,12 +826,50 @@ class RiskScorer:
             and in_usd < adaptive.onchain_1h_early_usd
         )
 
+        # Profile-gated Washout Immunity Shield: strictly requires ALL OI/GLS/TLS fields to be
+        # non-null so missing telemetry can never accidentally suppress a real P0 alert.
+        strict_telemetry_present = (
+            oi_48h is not None
+            and oi_24h is not None
+            and gls_now is not None
+            and tls_now is not None
+            and tls_24h is not None
+            and tls_48h is not None
+        )
+        if (
+            prof.enable_washout_immunity_shield
+            and tier == "P0"
+            and strict_telemetry_present
+            and not cx_nuclear_dump
+            and not cx_critical_dump
+            and not has_severe_onchain
+            and not climax_drain_top
+            and not guillotine_flash_break
+            and not guillotine_oi_surge
+            and not has_short_waterfall
+            and not has_oi_72h_unwind
+            and oi_48h > prof.washout_max_oi_48h_drop_pct
+            and oi_24h > -20.0
+            and tls_now >= 1.45
+            and (tls_now - gls_now) >= 0.40
+            and tls_24h > -10.0
+            and tls_48h > -12.0
+        ):
+            tier = "P1"
+            dampened_from_p0 = True
+            note_zh = (
+                f"洗盘免疫护盾：原生OI未见持续出逃且大户持仓维持强势"
+                f"(TLS={tls_now:.2f} vs GLS={gls_now:.2f})，暂按P1观察"
+            )
+
         # Short-squeeze anti-premature-exit guard: if retail is overwhelmingly short (GLS < 0.70),
         # no chip handoff has happened, and no critical external spot dump / flash-crash exists, cap at P1.
         if (
             tier == "P0"
             and not cx_nuclear_dump
             and not cx_critical_dump
+            and not climax_drain_top
+            and not guillotine_flash_break
             and not flash_crash_break
             and not dim_chips
             and gls_now is not None

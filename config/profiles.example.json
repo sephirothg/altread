@@ -1,0 +1,9 @@
+{
+  "default_profile": "default",
+  "symbol_profiles": {
+    "EXAMPLE_A": "oi_expanding_breakout",
+    "EXAMPLE_B": "pullback_no_chase",
+    "EXAMPLE_C": "high_control_box",
+    "EXAMPLE_D": "wide_oi_washout"
+  }
+}

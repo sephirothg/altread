@@ -22,6 +22,7 @@ from typing import Any
 
 from config.watchlist import CoinConfig
 from layer1.adaptive import AdaptiveThresholds, compute_adaptive_thresholds
+from layer1.profiles import DEFAULT_PROFILE, MicrostructureProfile
 from utils.models import MarketSnapshot
 
 
@@ -246,8 +247,10 @@ class LaunchScorer:
         risk_assessment: dict[str, Any] | None = None,
         coin: CoinConfig | None = None,
         adaptive: AdaptiveThresholds | None = None,
+        profile: MicrostructureProfile | None = None,
     ) -> LaunchAssessment:
         """Compute 0-100% launch confidence, alert gate, and 1x-spot entry plan."""
+        prof = profile or DEFAULT_PROFILE
         ms = snapshot.extra_signals.get("microstructure")
         ms = ms if isinstance(ms, dict) else {}
         cx = snapshot.extra_signals.get("cross_exchange_spot")
@@ -346,8 +349,17 @@ class LaunchScorer:
         bar15m_cls = str(ms.get("bar15m_classification") or "none")
 
         ls = snapshot.long_short_ratio
-        top_ls = snapshot.top_trader_long_short_ratio
+        top_ls = (
+            snapshot.top_trader_long_short_ratio
+            if snapshot.top_trader_long_short_ratio is not None
+            else _sf(ms.get("tls_now"))
+        )
         fr = snapshot.funding_rate
+        whale_retail_spread = (
+            round(top_ls - ls, 3)
+            if (top_ls is not None and ls is not None)
+            else None
+        )
 
         # Effective volume wake-up multiplier (prefer 7-day baseline to kill sideways noise!)
         eff_vm = bar4h_vm7d if bar4h_vm7d is not None else bar4h_vm
@@ -373,7 +385,7 @@ class LaunchScorer:
         )
         retail_extreme = ls is not None and ls >= 1.80 and not (strong_native_oi and gls_not_worsening)
 
-        if bar4h_chg is not None and bar4h_chg >= 22.0:
+        if bar4h_chg is not None and bar4h_chg >= prof.max_single_bar_chg_pct:
             oi_ref = oi_12h if oi_12h is not None else (oi_4h or 0.0)
             if native_oi_lagging or retail_extreme:
                 return LaunchAssessment(
@@ -383,7 +395,7 @@ class LaunchScorer:
                     score=0,
                     fake_breakout_trap=True,
                     trap_reason_zh=(
-                        f"单根4H暴涨 +{bar4h_chg:.1f}%（>=22%极端透支），但币本位持仓仅变 {oi_ref:+.1f}% "
+                        f"单根4H暴涨 +{bar4h_chg:.1f}%（>={prof.max_single_bar_chg_pct:.1f}%极端透支），但币本位持仓仅变 {oi_ref:+.1f}% "
                         f"或散户已拥挤（GLS {ls if ls is not None else 0.0:.2f}），典型借流动性派发陷阱"
                     ),
                 )
@@ -393,7 +405,7 @@ class LaunchScorer:
                 confidence_pct=55,
                 score=55,
                 should_alert=False,
-                summary_zh=f"单根4H涨幅+{bar4h_chg:.1f}%>=22%且伴随持仓扩容({oi_ref:+.1f}%)，标记过热观察，等回踩守住支撑再复核",
+                summary_zh=f"单根4H涨幅+{bar4h_chg:.1f}%>={prof.max_single_bar_chg_pct:.1f}%且伴随持仓扩容({oi_ref:+.1f}%)，标记过热观察，等回踩守住支撑再复核",
                 entry_plan=self._build_spot_entry_plan("BASE_WATCH", snapshot, ms),
                 overextended_watch=True,
             )
@@ -435,6 +447,94 @@ class LaunchScorer:
                     f"且散户多空比高达 {ls:.2f}（{ls_4h or 0.0:+.1f}%，散户追多无逼空燃料），警惕假突破反杀"
                 ),
             )
+
+        # Profile-gated whale net-short trap veto (top traders net short while retail is way more long)
+        if (
+            prof.enable_whale_short_trap_veto
+            and top_ls is not None
+            and top_ls < 1.0
+            and whale_retail_spread is not None
+            and whale_retail_spread <= -0.35
+            and (
+                (eff_vm is not None and eff_vm >= 1.8)
+                or price_spiked
+                or broke_7d
+                or broke_3d
+            )
+        ):
+            return LaunchAssessment(
+                stage="NONE",
+                stage_label_zh="大户净空反手压制（散户接盘陷阱）",
+                confidence_pct=0,
+                score=0,
+                fake_breakout_trap=True,
+                trap_reason_zh=(
+                    f"大户持仓多空比净空({top_ls:.2f}<1.0)且远弱于散户({ls:.2f}，"
+                    f"剪刀差 {whale_retail_spread:+.2f})，缺乏大户净多支撑，禁止追涨点火"
+                ),
+            )
+
+        # Profile-gated overheated retail crowding veto (enabled only for high-control box profiles)
+        if prof.enable_retail_crowding_veto:
+            mult_30d = (
+                snapshot.price / snapshot.low_30d
+                if (snapshot.low_30d is not None and snapshot.low_30d > 0)
+                else None
+            )
+            retail_not_flipping_short = bool(ls_4h is None or ls_4h > -5.0)
+            in_elevated_chase_zone = bool(
+                mult_30d is not None
+                and mult_30d >= 2.00
+                and ls is not None
+                and ls >= 1.95
+                and whale_retail_spread is not None
+                and whale_retail_spread <= -0.45
+            )
+            if (
+                ls is not None
+                and top_ls is not None
+                and ls >= 1.85
+                and whale_retail_spread is not None
+                and whale_retail_spread <= -0.25
+                and (retail_not_flipping_short or in_elevated_chase_zone)
+                and (
+                    (eff_vm is not None and eff_vm >= 1.8)
+                    or price_spiked
+                    or broke_7d
+                    or broke_3d
+                )
+            ):
+                return LaunchAssessment(
+                    stage="NONE",
+                    stage_label_zh="散户过热拥挤（大户无净多优势）",
+                    confidence_pct=0,
+                    score=0,
+                    fake_breakout_trap=True,
+                    trap_reason_zh=(
+                        f"散户多空比过热({ls:.2f})且大户持仓多空比({top_ls:.2f})无净多优势"
+                        f"（剪刀差 {whale_retail_spread:+.2f}），禁止追高点火"
+                    ),
+                )
+
+        # Profile-gated climax-volume chase watch (for pullback_no_chase regime):
+        # extreme single-bar volume climax after moving away from 7d low waits for pullback.
+        if prof.climax_vol_chase_mult_7d is not None and eff_vm is not None and eff_vm >= prof.climax_vol_chase_mult_7d:
+            bar4h_open_px_chk = _sf(ms.get("bar4h_open"))
+            pre_bar_px_chk = bar4h_open_px_chk if (bar4h_open_px_chk and bar4h_open_px_chk > 0) else snapshot.price
+            if low_7d and low_7d > 0 and (pre_bar_px_chk / low_7d) >= prof.climax_vol_chase_min_low_7d_mult:
+                return LaunchAssessment(
+                    stage="BASE_WATCH",
+                    stage_label_zh=f"放量脉冲等待回踩（{eff_vm:.1f}x量，勿追单柱脉冲）",
+                    confidence_pct=55,
+                    score=55,
+                    should_alert=False,
+                    summary_zh=(
+                        f"4H脉冲放量{eff_vm:.1f}x且起爆前已高于7日低点{pre_bar_px_chk / low_7d:.2f}x，"
+                        "按回踩确认模板静默观察，等回踩守住OI再介入"
+                    ),
+                    entry_plan=self._build_spot_entry_plan("BASE_WATCH", snapshot, ms),
+                    overextended_watch=True,
+                )
 
         # Avoid falsely vetoing structurally high-GLS coins when GLS is falling/flat AND native OI surges
         retail_way_more_bullish = (
@@ -478,9 +578,24 @@ class LaunchScorer:
             and (oi_4h is not None and oi_4h >= 15.0)
             and (ls_4h is not None and ls_4h <= -6.0)
         )
+        coiled_box_breakout = bool(
+            prof.enable_coiled_box_support
+            and broke_7d
+            and (eff_vm is not None and eff_vm >= 4.0)
+            and (bar4h_chg is not None and bar4h_chg >= 6.0)
+            and (
+                (oi_4h is not None and oi_4h >= 8.0)
+                or (oi_12h is not None and oi_12h >= 12.0)
+            )
+            and (
+                (whale_retail_spread is not None and whale_retail_spread >= 0.35)
+                or (ls is not None and ls < 1.0)
+            )
+        )
         structure_ok = (
             regime_4h == "bullish"
             or deep_bottom_reversal
+            or coiled_box_breakout
             or (regime_4h != "bearish" and (broke_7d or broke_3d or (eff_vm is not None and eff_vm >= 4.0)))
         )
 
@@ -500,7 +615,19 @@ class LaunchScorer:
             if oi_12h is not None and oi_12h >= 10.0:
                 base_pts += 10
                 base_parts.append(f"12h静默增仓+{oi_12h:.1f}%")
-            if base_pts >= 25 and regime_4h != "bearish":
+            coiled_box_watch_ok = bool(
+                regime_4h != "bearish"
+                or (
+                    prof.enable_coiled_box_support
+                    and ribbon_gap is not None
+                    and ribbon_gap <= 6.0
+                    and whale_retail_spread is not None
+                    and whale_retail_spread >= 0.80
+                    and oi_vol is not None
+                    and oi_vol >= 1.0
+                )
+            )
+            if base_pts >= 25 and coiled_box_watch_ok:
                 conf = min(55, base_pts)
                 return LaunchAssessment(
                     stage="BASE_WATCH",
@@ -570,6 +697,9 @@ class LaunchScorer:
         elif deep_bottom_reversal:
             p2 += 15
             p2_parts.append("深跌底部放量+持仓暴增V反起爆")
+        elif coiled_box_breakout:
+            p2 += 12
+            p2_parts.append("缩量箱体放量突破+原生OI扩张")
         if ribbon_gap is not None:
             if ribbon_gap <= 4.5:
                 p2 += 10

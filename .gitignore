@@ -21,3 +21,6 @@ data/
 # Private research case lists & downloaded historical caches
 research/cases.local.json
 research/output/
+
+# Private local microstructure profile mappings (never commit)
+config/profiles.local.json
