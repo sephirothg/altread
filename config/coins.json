@@ -200,6 +200,80 @@
           "total_supply": 10000000000
         }
       }
+    },
+    {
+      "symbol": "PLAY",
+      "binance_symbol": "PLAYUSDT",
+      "enabled": true,
+      "tags": ["watchlist"],
+      "threshold_overrides": {},
+      "custom_metadata": {
+        "aliases": ["PlaysOut"],
+        "onchain": {
+          "chain": "base",
+          "contract": "0x853a7c99227499dba9db8c3a02aa691afdebf841",
+          "total_supply": 5000000000
+        }
+      }
+    },
+    {
+      "symbol": "ON",
+      "binance_symbol": "ONUSDT",
+      "enabled": true,
+      "tags": ["watchlist"],
+      "threshold_overrides": {},
+      "custom_metadata": {
+        "aliases": ["Orochi Network"],
+        "onchain": {
+          "chain": "bsc",
+          "contract": "0x0e4f6209ed984b21edea43ace6e09559ed051d48",
+          "total_supply": 1000000000
+        }
+      }
+    },
+    {
+      "symbol": "FIGHT",
+      "binance_symbol": "FIGHTUSDT",
+      "enabled": true,
+      "tags": ["watchlist"],
+      "threshold_overrides": {},
+      "custom_metadata": {
+        "onchain": {
+          "chain": "bsc",
+          "contract": "0xb2d97c4ed2d0ef452654f5cab3da3735b5e6f3ab",
+          "total_supply": 10000000000
+        }
+      }
+    },
+    {
+      "symbol": "CT",
+      "binance_symbol": "CTUSDT",
+      "enabled": true,
+      "tags": ["watchlist"],
+      "threshold_overrides": {},
+      "custom_metadata": {
+        "aliases": ["Concrete"],
+        "onchain": {
+          "chain": "eth",
+          "contract": "0x0a092e544da31150b439a1aaa1a3a2214a867f46",
+          "total_supply": 1000000000
+        }
+      }
+    },
+    {
+      "symbol": "BEAT",
+      "binance_symbol": "BEATUSDT",
+      "enabled": true,
+      "tags": ["watchlist"],
+      "threshold_overrides": {},
+      "custom_metadata": {
+        "aliases": ["Audiera"],
+        "onchain": {
+          "chain": "bsc",
+          "contract": "0xcf3232b85b43bca90e51d38cc06cc8bb8c8a3e36",
+          "total_supply": 1000000000
+        }
+      }
     }
   ]
 }
